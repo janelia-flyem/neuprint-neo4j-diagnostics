@@ -1993,7 +1993,7 @@ def layer_timing(a, b, catalog, reps, tolerance, rep):
             rep.warn(f'timing / {spec["name"]}: B/A {ratio:.2f}x'
                      + (' [cached]' if spec.get('cached') else ''))
         tag = rep.s.dim(' [cached]') if spec.get('cached') else ''
-        rep(f'  {spec["name"]:<30} {ma * 1000:>8.0f}m {mb * 1000:>8.0f}m '
+        rep(f'  {spec["name"]:<30} {ma * 1000:>7.0f}ms {mb * 1000:>7.0f}ms '
             f'{ratio:>7.2f}{mark}{tag}')
     if flagged:
         rep(rep.s.yellow(
