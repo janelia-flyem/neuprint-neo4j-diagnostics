@@ -1,0 +1,10 @@
+cff-version: 1.2.0
+message: If you use this software, please cite it using the metadata from this file.
+title: neuprint-neo4j-diagnostics
+authors:
+- family-names: Svirskas
+  given-names: Rob
+  affiliation: Janelia Research Campus, Howard Hughes Medical Institute
+  orcid: https://orcid.org/0000-0001-8374-6008
+abstract: Read-only diagnostics for the Neo4j databases behind neuPrint
+repository-code: https://github.com/janelia-flyem/neuprint-neo4j-diagnostics
