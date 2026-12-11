@@ -34,7 +34,7 @@ What it compares, in three layers:
 
   DATA      :Meta provenance, node counts per label, how many Neurons carry
             each searched annotation property, type-level differences, and
-            per-ROI synapse totals summed out of every Segment's roiInfo.
+            per-ROI synapse totals from the roiInfo stored on :Meta.
             This is the original comparison.
 
             roiInfo earns its place here because it is the one body of data
@@ -44,6 +44,12 @@ What it compares, in three layers:
             stored rather than computed -- written as a JSON string at CSV
             import -- so a difference in it is always the pipeline that
             built the CSVs, never the server that serves them.
+
+            The totals are read from the one :Meta node.  --roiinfo-rollup
+            sums them out of every Segment instead, which also catches a
+            difference confined to individual Segments, but it is a
+            whole-graph query: see "On the roiInfo rollup" below before
+            pointing it at a server other people are using.
 
   FUNCTION  Every read-only neuPrintHTTP endpoint the client actually calls,
             invoked on both instances with identical inputs and the responses
@@ -75,6 +81,20 @@ Note also that /api/cached/* sits behind a ~24h in-memory cache inside
 neuPrintHTTP, so timing those endpoints measures the cache, not the database,
 unless the process was recently restarted.  They are marked `cached` in the
 report for that reason.
+
+On the roiInfo rollup
+---------------------
+--roiinfo-rollup asks each side to parse the roiInfo JSON of every Segment
+and sum it per ROI.  On a dataset of 21 million Segments that one query
+filled a 31G heap.  A Neo4j container whose memory limit is exactly heap
+plus page cache has nowhere to put that, and the kernel kills it: the
+dataset is gone for every client until the container restarts, and comes
+back with a cold page cache.  From here it looks like a query that failed
+with a dropped connection.
+
+So the rollup is off unless asked for.  Use it on a snapshot directory,
+which this tool starts and stops itself, or on a server nobody else
+depends on -- and remember that two front ends can share one Neo4j.
 
 On index usage
 --------------
@@ -1292,7 +1312,12 @@ def layer_data(a, b, rep, ev=None):
     return same
 
 
-ROIINFO_Q = (
+# One node per side: the per-ROI totals the pipeline stored on :Meta.
+META_ROIINFO_Q = 'MATCH (m:Meta) RETURN m.roiInfo'
+
+# One whole-graph query per side: every Segment's roiInfo, parsed and
+# summed server-side.  Opt-in -- see "On the roiInfo rollup" at the top.
+ROIINFO_ROLLUP_Q = (
     'MATCH (n:Segment) WHERE n.roiInfo IS NOT NULL '
     'WITH apoc.convert.fromJsonMap(n.roiInfo) AS m '
     'UNWIND keys(m) AS roi '
@@ -1301,9 +1326,42 @@ ROIINFO_Q = (
     'sum(coalesce(v.post, 0)) AS post ORDER BY roi'
 )
 
+# What a query error looks like when the server went away underneath it.
+SERVER_GONE_RE = re.compile(
+    r'EOF|ConnectivityError|connection (reset|refused|closed)|'
+    r'HTTP 50[234]', re.I)
 
-def layer_roiinfo(a, b, rep, ev=None):
-    """Per-ROI synapse totals, summed out of every Segment's roiInfo.
+
+def roiinfo_from_meta(inst):
+    """({roi: (pre, post)}, None) from Meta.roiInfo, or (None, error)."""
+    rows, err = inst.cypher(META_ROIINFO_Q)
+    if err:
+        return None, err
+    raw = rows[0][0] if rows and rows[0] else None
+    if raw is None:
+        return {}, None
+    try:
+        info = json.loads(raw) if isinstance(raw, str) else raw
+    except ValueError as e:
+        return None, f'Meta.roiInfo is not valid JSON ({e})'
+    if not isinstance(info, dict):
+        return None, 'Meta.roiInfo is not a JSON object'
+    # Entries also carry display fields (parent, isPrimary, description...)
+    # that differ between pipeline versions and are not synapse totals.
+    return {roi: (v.get('pre') or 0, v.get('post') or 0)
+            for roi, v in info.items() if isinstance(v, dict)}, None
+
+
+def roiinfo_from_segments(inst):
+    """({roi: (pre, post)}, None) summed over every Segment, or (None, error)."""
+    rows, err = inst.cypher(ROIINFO_ROLLUP_Q)
+    if err:
+        return None, err
+    return {r[0]: (r[1] or 0, r[2] or 0) for r in rows}, None
+
+
+def layer_roiinfo(a, b, rep, ev=None, rollup=False):
+    """Per-ROI synapse totals, from the roiInfo the pipeline stored.
 
     roiInfo is a JSON STRING property written at CSV import.  No server
     computes it, so a difference here is never a Neo4j difference -- it comes
@@ -1318,31 +1376,53 @@ def layer_roiinfo(a, b, rep, ev=None):
     because two different Phase 1 runs assign synapses to ROIs slightly
     differently.  Eight endpoints flagged it; none of them said "data".
 
-    The sum is done server-side, so the result is one row per ROI rather than
-    one per body.  Needs APOC for the JSON parse (apoc.convert.fromJsonMap,
-    present in APOC 3.5, 4.x and CalVer alike, and already relied on by
-    neuPrintHTTP itself).  Where it is missing the check is skipped with a
-    warning rather than failing the run -- an absent plugin is not evidence
+    By default the totals come from the :Meta node, which the same export
+    writes from the same ROI assignment: one node read per side.  With
+    `rollup` they are summed out of every Segment instead.  That also sees a
+    difference confined to individual Segments, but it is one whole-graph
+    query per side, it needs APOC for the JSON parse
+    (apoc.convert.fromJsonMap), and on a large dataset it can fill the heap
+    and get the server killed -- see "On the roiInfo rollup" at the top.
+
+    Returns True or False for a comparison that ran and None for one that
+    did not, so that the summary cannot say "identical" about a check that
+    never happened.  A side that cannot answer is a warning rather than a
+    failed run: an absent plugin or a dropped connection is not evidence
     that two stores disagree.
     """
     rep('\n--- roiInfo totals per ROI ---')
-    rep(rep.s.dim('  Summed from every Segment. Stored at import, so a '
-                  'difference here is the pipeline, not the server.'))
+    if rollup:
+        read, source = roiinfo_from_segments, 'the Segment rollup'
+        rep(rep.s.dim('  Summed from every Segment. Stored at import, so a '
+                      'difference here is the pipeline, not the server.'))
+    else:
+        read, source = roiinfo_from_meta, 'Meta.roiInfo'
+        rep(rep.s.dim('  Read from :Meta. Stored at import, so a difference '
+                      'here is the pipeline, not the server.'))
+        rep(rep.s.dim('  (--roiinfo-rollup sums every Segment instead; '
+                      'read its help first.)'))
 
-    ra, ea = a.cypher(ROIINFO_Q)
-    rb, eb = b.cypher(ROIINFO_Q)
+    da, ea = read(a)
+    # B is not asked once A has failed: there is nothing to compare its
+    # answer with, and the rollup is not a query to run for no reason.
+    db, eb = (None, None) if ea else read(b)
     if ea or eb:
         side = a.label if ea else b.label
-        rep(rep.s.yellow(f'  skipped -- {side}: {ea or eb}'))
-        rep.warn(f'roiInfo / not compared: {side} could not run the rollup '
+        rep(rep.s.yellow(f'  not compared -- {side}: {ea or eb}'))
+        if rollup and SERVER_GONE_RE.search(ea or eb):
+            rep(rep.s.yellow(
+                '  The server went away during the rollup. Check whether '
+                'that Neo4j restarted:'))
+            rep(rep.s.yellow(
+                '  with no memory above heap plus page cache, this query '
+                'gets it killed.'))
+        rep.warn(f'roiInfo / not compared: {side} could not read {source} '
                  f'({ea or eb})')
-        return True
+        return None
 
-    da = {r[0]: (r[1] or 0, r[2] or 0) for r in (ra or [])}
-    db = {r[0]: (r[1] or 0, r[2] or 0) for r in (rb or [])}
     if not da and not db:
         rep(rep.s.dim('  no roiInfo on either side -- nothing to compare'))
-        return True
+        return None
 
     same = row(rep, 'ROIs with roiInfo', len(da), len(db), cat='roiInfo')
 
@@ -2391,11 +2471,19 @@ def main(argv):
     p.add_argument('--no-indexes', action='store_true')
     p.add_argument('--no-config', action='store_true')
     p.add_argument('--no-connectivity', action='store_true')
-    p.add_argument(
+    roiinfo = p.add_mutually_exclusive_group()
+    roiinfo.add_argument(
         '--no-roiinfo', action='store_true',
-        help='skip the per-ROI roiInfo rollup. It parses every Segment\'s '
-             'roiInfo server-side, which is the slowest query in the data '
-             'layer on a large dataset.')
+        help='skip the per-ROI roiInfo comparison.')
+    roiinfo.add_argument(
+        '--roiinfo-rollup', action='store_true',
+        help='sum the per-ROI totals out of every Segment\'s roiInfo instead '
+             'of reading them from :Meta. This also catches a difference '
+             'confined to individual Segments, but it is one whole-graph '
+             'query per side that can fill the heap on a large dataset, and '
+             'a Neo4j with no memory above heap plus page cache is killed '
+             'when it does. For a snapshot side, or a server nobody else '
+             'depends on.')
     p.add_argument(
         '--no-attribution', action='store_true',
         help='skip the attribution section, which groups the findings by the '
@@ -2506,7 +2594,8 @@ def main(argv):
         args.no_config = args.no_connectivity = True
         args.no_roiinfo = True
 
-    roiinfo_same = True if args.no_roiinfo else layer_roiinfo(a, b, rep, ev)
+    roiinfo_same = None if args.no_roiinfo else layer_roiinfo(
+        a, b, rep, ev, rollup=args.roiinfo_rollup)
     conn_same = True if args.no_connectivity else layer_connectivity(
         a, b, args.sample, rep)
     index_same = True if args.no_indexes else layer_indexes(a, b, rep)
@@ -2540,6 +2629,11 @@ def main(argv):
             continue
         if not enabled:
             rep(f'  {name:<22} {rep.s.dim("skipped")}')
+            continue
+        # A layer that ran but could not compare says so. Reporting it as
+        # "identical" would claim a check that did not happen.
+        if good is None:
+            rep(f'  {name:<22} {rep.s.yellow("not compared")}')
             continue
         # Neutral wording on purpose: whether a flagged layer is a failure is
         # decided by the findings below -- it may be only warnings, or a
