@@ -226,7 +226,7 @@ changed. Takes two `server[:dataset]` targets, so it compares either two
 servers or two datasets on one server.
 
 Six layers: `:Meta` provenance and node counts; **per-ROI synapse totals**
-summed out of every Segment's `roiInfo`; a **connectivity sample** that
+from the `roiInfo` stored on `:Meta`; a **connectivity sample** that
 compares edges and weights for bodies present on both, because matching counts
 prove nothing about which bodies are joined to which; the index inventory;
 server configuration; and **19 read-only endpoints**, 23 responses at the
@@ -237,9 +237,18 @@ all match exactly while every ROI figure a user sees is different — observed o
 wasp3, where all 95 ROIs disagreed and the only sign of it was eight endpoints
 flagging downstream. `roiInfo` is stored as a JSON string at CSV import rather
 than computed per query, so a difference in it is always the pipeline that
-built the CSVs, never the server. It needs APOC for the JSON parse and is
-skipped with a warning where that is missing; `--no-roiinfo` turns it off, as
-it is the slowest query in the data layer on a large dataset.
+built the CSVs, never the server. The totals are read from the one `:Meta`
+node; `--no-roiinfo` turns the layer off.
+
+`--roiinfo-rollup` sums the totals out of every Segment instead, which also
+catches a difference confined to individual Segments. It is off by default
+because it is a whole-graph query: each side parses the `roiInfo` JSON of every
+Segment (this needs APOC), and on a dataset of 21 million Segments that filled
+a 31G heap. A Neo4j container whose memory limit is exactly heap plus page
+cache is killed when that happens, and the dataset is gone for every client
+until the container restarts. Keep the rollup for a snapshot directory, which
+the tool starts and stops itself, or for a server nobody else depends on, and
+remember that two front ends can share one Neo4j.
 
 ```bash
 ./compare/compare-datasets.py neuprint-pre:yakuba neuprint-test   # two servers
