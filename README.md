@@ -654,7 +654,9 @@ is a password an argument that `ps` on any host could show.
 
 **Verdicts.** `DIFF` is an inconsistency between two sources: a config points
 at a service that is Down or does not exist; a service is Up but no config
-references it; a service is Up but **nothing answers on bolt**, or bolt answers
+references it (the table calls it `Up (unused)`); a service is Degraded, with
+fewer replicas running than it asks for, whether or not a config names it;
+a service is Up but **nothing answers on bolt**, or bolt answers
 but a one-row Meta query does not finish in two minutes, so whatever it
 holds is not served; a dataset:tag is held by two running services; a
 placement constraint names one node and the task runs on another; an endpoint
@@ -700,11 +702,11 @@ Both files are gitignored: they name internal hosts.
 
 | column | from | why |
 |---|---|---|
-| `Status` | `docker service ls`, plus `:Meta` | `Up`, `Down (0/0)`, `Not deployed`; and `Hidden` for an Up store whose Meta has `hideDataSet=true`, which runs and is served but is not listed by neuPrintExplorer. The judge treats Hidden as Up: hiding is a choice, not a fault. |
+| `Status` | `docker service ls`, plus the configs and `:Meta` | `Up`, `Degraded (n/m)`, `Down (0/0)`, `Not deployed`; `Up (unused)` for an Up store that no neuprinthttp config names, so nothing reads it (an old store left running as a fallback after a cutover, or one never wired in); and `Hidden` for an Up store whose Meta has `hideDataSet=true`, which runs and is served but is not listed by neuPrintExplorer. The judge treats both as Up: an unused store also gets the "unreferenced" DIFF, while hiding is a choice, not a fault. `Up (unused)` is not shown while any config.json is unreadable. |
 | `running on` | `docker service ps` | the node the task is actually on (every node, if a service has more than one task); `node` is the `host.role` placement constraint, blank when the constraint is of another kind. A mismatch is a DIFF. |
 | `since` | the running task's `Status.Timestamp` | when the container last (re)started. `neo4j-fib19` had been Up for weeks while dead on bolt; this is how long. |
 | `serves` | `Meta.dataset:tag` | what the store holds. Names lie: `neo4j-wasp` holds `wasp3:v0.8`, `neo4j-wasp-calver` holds `wasp3:v0.0`. |
-| `served by` | each endpoint's `/api/dbmeta/datasets` | the public hosts that actually expose a dataset:tag this store holds. M/A says configured, `serves` says held, this says reachable. |
+| `served by` | each endpoint's `/api/dbmeta/datasets`, plus the configs | the public hosts that actually expose a dataset:tag this store holds and whose config names this store. M/A says configured, `serves` says held, this says reachable. When two running stores hold the same dataset:tag, only the one a config points at is listed. |
 | `uuid` | `Meta.uuid` | which DVID node the store was built from. On its own it does not prove the same data: see the next three columns. |
 | `dvid node` | `GET /api/repo/<uuid>/info` on the config's skeleton server | `locked`, or `UNLOCKED (+N since)` with the repo mutations since the build; `not checked: <why>` when the DVID server could not be asked or the uuid is not a DVID node (bucket-backed datasets); blank when no config names a DVID server for the dataset:tag. |
 | `mutation id` | `Meta.latestMutationId` | the newest segmentation mutation the build saw. Two stores with the same uuid and different mutation ids were built from a moving head at different times. |

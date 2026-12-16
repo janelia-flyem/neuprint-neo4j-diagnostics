@@ -55,7 +55,9 @@ What the verdicts mean
 ----------------------
   DIFF  something is inconsistent between two sources and should be looked
         at: a config points at a service that is Down or does not exist; a
-        service is Up but no config references it; a service is Up but
+        service is Up but no config references it (the table calls it
+        "Up (unused)"); a service is Degraded, with fewer replicas running
+        than it asks for; a service is Up but
         nothing answers on bolt, or a one-row Meta query does not finish;
         a dataset:tag is held by two running services; a placement
         constraint names one node and the task runs on another; an endpoint
@@ -141,6 +143,9 @@ META_CYPHER = ('MATCH (m:Meta) RETURN '
 # swarm has that is not listed here is appended after these, alphabetically.
 INSTANCE_ORDER = ['public', 'test', 'test-bak', 'pre', 'cns', 'examples',
                   'yakuba', 'zipursky', 'fish2', 'fabg']
+
+# Table status of a store that runs but that no neuprinthttp config names.
+UNUSED = 'Up (unused)'
 
 
 # ---- remote plumbing --------------------------------------------------------
@@ -328,24 +333,56 @@ def memory_of(svc):
     return svc.get('heap') or '', svc.get('pagecache') or '', svc.get('mem_limit') or ''
 
 
-def display_status(svc):
-    """status_of, except that an Up store whose every Meta node carries
-    hideDataSet=true reads Hidden: it runs and is served, but neuPrintExplorer
-    does not list it. The judge keeps using status_of; hiding is intentional."""
+def config_refs(name, instances):
+    """(instance, 'M' or 'A') for each neuprinthttp config that names this
+    neo4j service: M as its main store, A in mainstore-alternatives."""
+    refs = []
+    for inst in instances.values():
+        if (inst.get('main') or {}).get('service') == name:
+            refs.append((inst['instance'], 'M'))
+        elif any(a['service'] == name for a in inst.get('alternatives', [])):
+            refs.append((inst['instance'], 'A'))
+    return refs
+
+
+def display_status(svc, instances):
+    """status_of, refined in two ways for the table only (the judge keeps
+    using status_of):
+
+    Up (unused)  it runs, but no neuprinthttp config names it, so nothing
+                 reads it: a store kept up as a fallback after a cutover, or
+                 one that was never wired in. Not said while any config.json
+                 is unreadable, because that config may be the one naming it.
+    Hidden       every Meta node carries hideDataSet=true: it runs and is
+                 served, but neuPrintExplorer does not list it. Intentional.
+    """
     st = status_of(svc['replicas'])
+    if st != 'Up':
+        return st
+    unreadable = any(i.get('error') for i in instances.values())
+    if not unreadable and not config_refs(svc['name'], instances):
+        return UNUSED
     metas = svc.get('meta') or []
-    if st == 'Up' and metas and all(m.get('hidden') for m in metas):
+    if metas and all(m.get('hidden') for m in metas):
         return 'Hidden'
     return st
 
 
 def served_by(svc, instances):
-    """Which public endpoints list a dataset:tag this store holds."""
+    """Which public endpoints serve a dataset:tag from this store: the
+    endpoint lists one the store holds, and that instance's config names the
+    store. The config half matters when two running stores hold the same
+    dataset:tag (an old store left up as a fallback): only the one a config
+    points at is behind the endpoint. An instance whose config.json could not
+    be read is matched on the dataset:tag alone."""
     held = {m['served'] for m in svc.get('meta') or []}
+    named_by = {who for who, _ in config_refs(svc['name'], instances)}
     hosts = []
     for inst in instances.values():
         ep = inst.get('endpoint') or {}
-        if held & set(ep.get('datasets') or []):
+        if not held & set(ep.get('datasets') or []):
+            continue
+        if inst['instance'] in named_by or inst.get('error'):
             hosts.append(ep['host'])
     return ', '.join(sorted(hosts))
 
@@ -982,6 +1019,12 @@ def judge(swarm, instances, rep):
         st = status_of(svc['replicas'])
         if st == 'Up' and not referenced[name] and not unreadable:
             rep.diff(f'service / {short} / unreferenced: Up but no neuprinthttp config points at it')
+        # Fewer tasks running than the service asks for. Reported for every
+        # such store, named by a config or not: one that no config names
+        # would otherwise show only as a red cell in the table.
+        if st.startswith('Degraded'):
+            task = f'; task state: {svc["state"]}' if svc.get('state') else ''
+            rep.diff(f'service / {short} / degraded: {svc["replicas"]} replicas running{task}')
         if st == 'Up' and svc['constraint'] and svc['nodes'] and any(n != svc['constraint'] for n in svc['nodes']):
             rep.diff(f'placement / {short} / {svc["constraint"]}: constrained there but running on {svc["node"]}')
 
@@ -1115,7 +1158,7 @@ def write_csv(path, swarm, instances, notes):
         metas = svc.get('meta') or []
         join = lambda key: ', '.join(m[key] for m in metas)          # noqa: E731
         pre_post = ', '.join(f'{m["pre"]} / {m["post"]}' for m in metas if m['pre'] or m['post'])
-        rows.append([short, display_status(svc), version_of(svc['image']), svc['constraint'],
+        rows.append([short, display_status(svc, instances), version_of(svc['image']), svc['constraint'],
                      svc['node'], svc.get('since', ''), join('served'), served_by(svc, instances),
                      join('uuid'), ', '.join(dvid_state(m)[0] for m in metas), join('mutation'), join('captured'),
                      pre_post, svc.get('data_dir', ''), *memory_of(svc)]
@@ -1135,11 +1178,11 @@ def write_csv(path, swarm, instances, notes):
         w.writerows(rows)
         w.writerow([])
         w.writerow(['Key: M = main server in the config; A = entry in mainstore-alternatives.'])
-        w.writerow(['Status is from docker service ls: Up = n/n replicas; Hidden = Up but Meta.hideDataSet is true, so neuPrintExplorer does not list it; Down (0/0) = scaled to zero; Not deployed = named by a config but not a swarm service.'])
+        w.writerow([f'Status is from docker service ls: Up = n/n replicas; {UNUSED} = Up but no neuprinthttp config names it, so nothing reads it; Hidden = Up but Meta.hideDataSet is true, so neuPrintExplorer does not list it; Degraded (n/m) = fewer replicas running than asked for; Down (0/0) = scaled to zero; Not deployed = named by a config but not a swarm service.'])
         w.writerow(['neo4j version is the image tag from docker service ls (blank = not deployed). node is the host.role placement constraint; running on is the node the task is actually on; since is the date the running task started.'])
         w.writerow(['serves, uuid, mutation id, captured and pre / post come from each running store\'s :Meta node (dataset:tag, uuid, latestMutationId, the mutation half of lastDatabaseEdit, totalPreCount / totalPostCount), read over the swarm network.'])
         w.writerow(['dvid node is the Locked flag of the uuid in its DVID repo (GET /api/repo/<uuid>/info on the server the config names for its skeletons): locked, or UNLOCKED with the number of repo mutations since the build; blank when no config names a DVID server for the dataset:tag.'])
-        w.writerow(['served by lists the public endpoints whose /api/dbmeta/datasets includes a dataset:tag this store holds.'])
+        w.writerow(['served by lists the public endpoints whose config names this store and whose /api/dbmeta/datasets includes a dataset:tag it holds.'])
         w.writerow(['data dir is the volume (or host path) mounted at /data. heap, page cache and memory limit are configured, not measured: the first two from the service environment (NEO4J_*_memory_heap_max__size, NEO4J_*_memory_pagecache_size), the last from the swarm resource limit.'])
 
 
@@ -1208,13 +1251,15 @@ def print_report(rep, swarm, instances, manager, show_meta):
     rep.heading('--- neo4j services ---')
     rows = neo4j_rows(swarm, instances)
     w = max([24] + [len(r['name']) - len(STACK) - 1 for r in rows])
-    rep(s.dim(f'  {"service":<{w}} {"status":<12} {"version":<10} {"node":<8} {"on":<8} {"since":<11} {"configs":<28} serves'))
+    rep(s.dim(f'  {"service":<{w}} {"status":<14} {"version":<10} {"node":<8} {"on":<8} {"since":<11} {"configs":<28} serves'))
     for svc in rows:
         name = svc['name']
         short = name[len(STACK) + 1:]
-        st = display_status(svc)
-        st_s = (s.green(f'{st:<12}') if st == 'Up' else s.yellow(f'{st:<12}') if st == 'Hidden'
-                else s.dim(f'{st:<12}') if st.startswith('Down') else s.red(f'{st:<12}'))
+        st = display_status(svc, instances)
+        running = status_of(svc['replicas']) == 'Up'                # whatever the table calls it
+        st_s = f'{st:<14}'                                          # as wide as "Degraded (0/1)"
+        st_s = (s.green(st_s) if st == 'Up' else s.yellow(st_s) if st in ('Hidden', UNUSED)
+                else s.dim(st_s) if st.startswith('Down') else s.red(st_s))
         refs = []
         for c in cols:
             inst = instances[c]
@@ -1222,17 +1267,20 @@ def print_report(rep, swarm, instances, manager, show_meta):
                 refs.append(f'{c}:M')
             elif any(a['service'] == name for a in inst.get('alternatives', [])):
                 refs.append(f'{c}:A')
-        refs_s = ' '.join(refs) if refs else (s.red('none') if st in ('Up', 'Hidden') else s.dim('none'))
+        refs_plain = ' '.join(refs) or 'none'
+        refs_s = f'{refs_plain:<28}'                                # pad, then color: the codes have no width
+        if not refs:
+            refs_s = s.red(refs_s) if running else s.dim(refs_s)
         on = f'{svc["node"]:<8}' if svc['node'] else s.dim(f'{"-":<8}')
         if show_meta:
             if svc.get('meta') is None:
-                served = s.dim('-' if st not in ('Up', 'Hidden') else svc.get('meta_error', '?'))
+                served = s.dim('-' if not running else svc.get('meta_error', '?'))
             else:
                 served = ', '.join(m['served'] for m in svc['meta']) or s.yellow('no Meta')
         else:
             served = ''
         since = f'{svc["since"]:<11}' if svc.get('since') else s.dim(f'{"-":<11}')
-        rep(f'  {short:<{w}} {st_s} {version_of(svc["image"]):<10} {svc["constraint"]:<8} {on} {since} {refs_s:<28} {served}')
+        rep(f'  {short:<{w}} {st_s} {version_of(svc["image"]):<10} {svc["constraint"]:<8} {on} {since} {refs_s} {served}')
     if show_meta:
         print_provenance(rep, swarm, instances)
 
