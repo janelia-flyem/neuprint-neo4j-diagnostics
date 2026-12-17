@@ -544,7 +544,8 @@ Rebuilds the "config to neo4j service map" from the live swarm instead of by
 hand, and adds what a spreadsheet cannot hold: what each neuprinthttp instance
 serves right now, which `dataset:tag` each running neo4j actually contains and
 which public hosts expose it, when each container last started, where its
-data lives and how much memory it is allowed.
+data lives, how much memory it is allowed, and how much of each node the
+swarm has already promised away.
 
 ```bash
 export NEUPRINT_JWT=<your token>
@@ -588,7 +589,7 @@ others:
 
 | source | from | gives |
 |---|---|---|
-| **swarm** | `docker service ls / inspect / ps`, `docker node ls`, `docker inspect` of the running tasks, all on the manager | replicas (Up, Parked = 0/0, Not deployed), image tag = Neo4j version, `host.role` placement constraint, the node(s) the task is actually on and when it started, the `/data` volume, heap and page cache settings, the swarm memory limit |
+| **swarm** | `docker service ls / inspect / ps`, `docker node ls`, `docker inspect` of the running tasks, all on the manager | replicas (Up, Parked = 0/0, Not deployed), image tag = Neo4j version, `host.role` placement constraint, the node(s) the task is actually on and when it started, the `/data` volume, heap and page cache settings, the swarm memory limit, the memory and CPUs each node has installed and each service reserves |
 | **configs** | `/opt/conf/<instance>/conf/config.json`, read over ssh **from the node each neuprinthttp runs on** | main store (**M**) and every `mainstore-alternatives` entry (**A**), each with its `database` key if any; credentials held in memory for the Meta pass and never written |
 | **endpoints** | `https://neuprint-<x>.janelia.org/api/{version,dbmeta/database,dbmeta/datasets}` | what each instance serves, from outside |
 | **meta** | `MATCH (m:Meta) RETURN m.dataset, m.tag, m.uuid, m.hideDataSet, m.totalPreCount, m.totalPostCount, m.latestMutationId, m.lastDatabaseEdit` (as one pipe-joined string), via `cypher-shell` in one throwaway container on the probe node, over the swarm overlay network | `dataset:tag` per running store — the only way to tell `wasp3:v0.8` from `wasp3:v0.0`, whose uuid and lastDatabaseEdit are identical — plus hidden, uuid, synapse counts, the newest DVID mutation the build saw and when |
@@ -671,8 +672,48 @@ be called unreferenced), stale config copies, a CalVer store named without a
 could not start or that did not finish in time, an Up store with no VIP on the
 overlay (so it could not be probed), a Meta read that failed for a reason
 other than bolt being down, a DVID server that could not be asked, two
-stores that share a uuid but saw different mutation ids, and skeletons
-fetched from a DVID node upstream of the store's or outside its lineage.
+stores that share a uuid but saw different mutation ids, skeletons
+fetched from a DVID node upstream of the store's or outside its lineage,
+and the two capacity findings described next.
+
+**Capacity.** After the node list the report has one row per node: memory
+and CPUs installed, reserved and free, the number of tasks placed there, and
+how many services are parked there with what they would reserve if started.
+
+```
+--- capacity: what the swarm has reserved on each node ---
+  node         memory  reserved      free    cpus reserved  free   tasks  parked (would reserve)
+  node-a      1007.2G    928.0G     79.2G     256      106   150      15  1 (20.0G, 2 CPUs)
+  node-b      1006.9G    896.0G    110.9G     256      232    24      34  10 (180.0G, 50 CPUs)
+```
+
+These are the scheduler's own figures. It places a task only where the
+task's reservation still fits in installed minus reserved, on memory and on
+CPUs separately. A task that fits nowhere is not an error to the swarm: it
+stays Pending until any other service on that node stops, takes the room
+that frees, and the service that stopped cannot come back. That is how a
+store nobody was using took a nightly store's place during its swap, and
+the public site for that dataset was down for six hours. The service had
+been scaled to zero by hand; a stack deploy from a file that still said one
+replica asked for it again on a node with no room.
+
+Two `WARN` findings come out of the table:
+
+- `capacity / <service> / no room`: a service that is not running (Parked,
+  or Degraded with a task that has no node) reserves more memory or more
+  CPUs than its node has free. Starting it leaves it Pending.
+- `capacity / <node> / parked`: the parked services pinned to the node fit
+  one at a time but not all together, which is what a stack deploy from a
+  stale file would ask for.
+
+`reserved` counts a service against the node its task is on; `parked` and
+the findings go by the `host.role` constraint, so a service that is not
+running and has no such constraint belongs to no row. The figures are
+reservations only: memory used outside the swarm on the same host, and a
+container using more than it reserved (up to its limit), are not in them,
+so a node can be short of memory with room left to reserve. The table is
+read from the running swarm, not from the stack file, so it also counts a
+service the file no longer has.
 
 **Provenance.** The report's provenance section lists, per running store,
 the DVID node it was built from and that node's state in its repo. Two
@@ -714,6 +755,7 @@ Both files are gitignored: they name internal hosts.
 | `pre / post` | `Meta.totalPreCount / totalPostCount` | size sanity: two stores claiming the same dataset:tag should agree. |
 | `data dir` | the mount at `/data` | the named volume (or host path) the store lives in; needed before moving anything off a host. |
 | `heap`, `page cache`, `memory limit` | `NEO4J_*_memory_heap_max__size`, `NEO4J_*_memory_pagecache_size`, the swarm resource limit | configured, not measured: what the store may use, for capacity planning when consolidating hosts. Three columns so a sheet can sum them. Only the memory keys leave the host: the same Env block can carry `NEO4J_AUTH`. |
+| `memory reserved`, `cpus reserved` | the swarm resource reservation | what the scheduler sets aside on the node for each task, and what a parked service needs free there before it can start again. Summed by `running on`, they give the capacity table's `reserved`. |
 
 When the probe container cannot run at all, or does not finish within its
 time limit, that is reported once as `probe / <node> / <image>` with the

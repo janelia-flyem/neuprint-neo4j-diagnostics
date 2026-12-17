@@ -27,7 +27,10 @@ Where the facts come from, and how far each one is trusted
   swarm      `docker service ls / inspect / ps` and `docker node ls` on the
              manager. Replicas (1/1 Up, 0/0 Parked), image tag (the Neo4j
              version), placement constraint (where it should run) and the
-             node its task is on (where it does run).
+             node its task is on (where it does run). Also what each node
+             has installed and what each service reserves, which is all
+             the scheduler looks at when it places a task: the capacity
+             table adds them up per node.
   configs    /opt/conf/<instance>/conf/config.json, read from the node each
              neuprinthttp task runs on -- not from the manager, because every
              host carries copies and some are stale. The main store is the
@@ -46,6 +49,18 @@ Where the facts come from, and how far each one is trusted
              node a store was built from is locked, how many mutations the
              repo has seen since, and which node the skeletons come from.
              No DVID token is used; repo info is readable on the site network.
+
+Capacity
+--------
+The scheduler places a task only on a node where the task's reservation
+still fits in what is installed minus what the tasks already there have
+reserved. A task that fits nowhere stays Pending, quietly, until any other
+service on that node stops; then it takes the room, and the service that
+stopped (a nightly store being swapped, say) cannot come back. The capacity
+table shows those figures per node, with what the services parked there
+would reserve if they were started. They are reservations only: memory in
+use outside the swarm, and a container using more than it reserved, are not
+in them.
 
 Each source is collected independently. When one cannot be read the report
 says so and the others still run; a verdict that needs a missing source is
@@ -73,7 +88,10 @@ What the verdicts mean
         that could not be asked, two stores that share a uuid but saw
         different mutation ids (an unlocked node read at different times,
         so "same uuid" proves nothing), skeletons fetched from a DVID node
-        upstream of the store's or outside its lineage.
+        upstream of the store's or outside its lineage, a service that is
+        not running and whose reservation no longer fits on the node it is
+        pinned to, a node whose parked services could not all be started
+        again together.
 
 Outputs
 -------
@@ -82,7 +100,8 @@ Outputs
         (neo4j service, Status, neo4j version, node, one M/A column per
         neuprinthttp instance, notes) plus running on, since, serves,
         served by, uuid, dvid node, mutation id, captured, pre / post,
-        data dir, heap, page cache and memory limit.
+        data dir, heap, page cache, memory limit, memory reserved and
+        cpus reserved.
   Pass --notes-from <csv> to copy the notes column from a previous CSV by
   service name, so hand-written context survives a regeneration.
 
@@ -238,7 +257,7 @@ set -o pipefail
 names=$(docker service ls --format '{{.Name}}')
 echo "@@NODES"
 for n in $(docker node ls -q); do
-  docker node inspect "$n" --format '{{.Description.Hostname}}'$'\t''{{.Status.State}}'$'\t''{{.Spec.Availability}}'$'\t''{{if .ManagerStatus}}{{.ManagerStatus.Leader}}{{else}}worker{{end}}'$'\t''{{index .Spec.Labels "host.role"}}'
+  docker node inspect "$n" --format '{{.Description.Hostname}}'$'\t''{{.Status.State}}'$'\t''{{.Spec.Availability}}'$'\t''{{if .ManagerStatus}}{{.ManagerStatus.Leader}}{{else}}worker{{end}}'$'\t''{{index .Spec.Labels "host.role"}}'$'\t''{{with .Description.Resources}}{{.NanoCPUs}}{{end}}'$'\t''{{with .Description.Resources}}{{.MemoryBytes}}{{end}}'
 done
 echo "@@SERVICES"
 docker service ls --format '{{.Name}}'$'\t''{{.Replicas}}'$'\t''{{.Image}}'
@@ -246,7 +265,7 @@ echo "@@INSPECT"
 # One inspect per service: the summary line, then one ENV line per variable.
 # Only the memory keys leave the host: the same Env block can carry NEO4J_AUTH.
 for s in $names; do
-  docker service inspect "$s" --format '{{.Spec.Name}}'$'\t''{{join .Spec.TaskTemplate.Placement.Constraints ","}}'$'\t''{{range .Spec.TaskTemplate.Networks}}{{.Target}} {{end}}'$'\t''{{range .Endpoint.VirtualIPs}}{{.NetworkID}}={{.Addr}} {{end}}'$'\t''{{range .Spec.TaskTemplate.ContainerSpec.Mounts}}{{if eq .Target "/data"}}{{.Source}}{{end}}{{end}}'$'\t''{{if .Spec.TaskTemplate.Resources}}{{if .Spec.TaskTemplate.Resources.Limits}}{{.Spec.TaskTemplate.Resources.Limits.MemoryBytes}}{{end}}{{end}}'$'\n''{{range .Spec.TaskTemplate.ContainerSpec.Env}}ENV'$'\t''{{$.Spec.Name}}'$'\t''{{.}}'$'\n''{{end}}'
+  docker service inspect "$s" --format '{{.Spec.Name}}'$'\t''{{join .Spec.TaskTemplate.Placement.Constraints ","}}'$'\t''{{range .Spec.TaskTemplate.Networks}}{{.Target}} {{end}}'$'\t''{{range .Endpoint.VirtualIPs}}{{.NetworkID}}={{.Addr}} {{end}}'$'\t''{{range .Spec.TaskTemplate.ContainerSpec.Mounts}}{{if eq .Target "/data"}}{{.Source}}{{end}}{{end}}'$'\t''{{if .Spec.TaskTemplate.Resources}}{{if .Spec.TaskTemplate.Resources.Limits}}{{.Spec.TaskTemplate.Resources.Limits.MemoryBytes}}{{end}}{{end}}'$'\t''{{with .Spec.TaskTemplate.Resources}}{{with .Reservations}}{{.NanoCPUs}}{{end}}{{end}}'$'\t''{{with .Spec.TaskTemplate.Resources}}{{with .Reservations}}{{.MemoryBytes}}{{end}}{{end}}'$'\n''{{range .Spec.TaskTemplate.ContainerSpec.Env}}ENV'$'\t''{{$.Spec.Name}}'$'\t''{{.}}'$'\n''{{end}}'
 done | awk -F'\t' '$1 != "ENV" || $3 ~ /^NEO4J_(dbms|server)_memory_(heap_max__size|pagecache_size)=/'
 echo "@@TASKS"
 tasks=$(docker service ps $(docker service ls -q) --no-trunc --filter desired-state=running --format '{{.ID}}'$'\t''{{.Name}}'$'\t''{{.Node}}'$'\t''{{.CurrentState}}' 2>/dev/null)
@@ -271,14 +290,16 @@ docker network ls --no-trunc --format '{{.ID}}'$'\t''{{.Name}}'
             sections[cur].append(line.split('\t'))
 
     nodes = {}
-    for host, state, avail, mgr, role in sections.get('NODES', []):
+    for host, state, avail, mgr, role, cpus, mem in sections.get('NODES', []):
         nodes[host] = dict(short=hostname_short(host), state=state, availability=avail,
-                           manager=(mgr != 'worker'), leader=(mgr == 'true'), role=role or '')
+                           manager=(mgr != 'worker'), leader=(mgr == 'true'), role=role or '',
+                           cpus=to_int(cpus) / 1e9, mem=to_int(mem))
     services = {}
     for name, replicas, image in sections.get('SERVICES', []):
         services[name] = dict(name=name, replicas=replicas, image=image,
                               constraint='', node='', nodes=[], state='', networks=[], vips={},
-                              data_dir='', mem_limit='', heap='', pagecache='', since='')
+                              data_dir='', mem_limit='', heap='', pagecache='', since='',
+                              res_mem=0, res_cpus=0.0)
     for fields in sections.get('INSPECT', []):
         if fields[0] == 'ENV':
             _, svc, kv = fields
@@ -286,7 +307,7 @@ docker network ls --no-trunc --format '{{.ID}}'$'\t''{{.Name}}'
             if svc in services:
                 services[svc]['pagecache' if 'pagecache' in key else 'heap'] = value
             continue
-        name, constraint, nets, vips, data_dir, limit = fields
+        name, constraint, nets, vips, data_dir, limit, res_cpus, res_mem = fields
         if name in services:
             # Only a host.role placement is a node name. Any other constraint
             # (node.role==manager, node.hostname==...) is kept out of the
@@ -305,6 +326,10 @@ docker network ls --no-trunc --format '{{.ID}}'$'\t''{{.Name}}'
                 services[name]['vips'][nid] = addr.split('/')[0]
             services[name]['data_dir'] = data_dir
             services[name]['mem_limit'] = human_bytes(limit)
+            # What the scheduler sets aside for each task of the service, as
+            # numbers: capacity_of adds them up per node.
+            services[name]['res_mem'] = to_int(res_mem)
+            services[name]['res_cpus'] = to_int(res_cpus) / 1e9
     # Tasks report the node's hostname; the rest of the fleet speaks in
     # host.role labels. Translate where a label exists. A service
     # with several running tasks lists every node; `since` is the oldest.
@@ -333,9 +358,89 @@ def human_bytes(n):
     return f'{n / 2**30:g}G' if n else ''
 
 
+def to_int(text):
+    """A docker inspect number, or 0 where the field is unset or empty."""
+    try:
+        return int(text)
+    except (TypeError, ValueError):
+        return 0
+
+
 def memory_of(svc):
     """(heap, page cache, limit) as configured, each '' when unset."""
     return svc.get('heap') or '', svc.get('pagecache') or '', svc.get('mem_limit') or ''
+
+
+def reservation_of(svc):
+    """(memory, cpus) the swarm reserves for each task, each '' when unset."""
+    cpus = svc.get('res_cpus') or 0
+    return human_bytes(svc.get('res_mem') or 0), f'{cpus:g}' if cpus else ''
+
+
+def gib(n):
+    return f'{n / 2**30:.1f}G'
+
+
+def capacity_of(swarm):
+    """One row per node: what is installed, what the tasks placed there have
+    reserved, what is left to reserve, and the services pinned there that are
+    not running.
+
+    These are the scheduler's own figures. It places a task only on a node
+    where the task's reservation still fits in installed minus reserved; a
+    task that fits nowhere stays Pending, and takes the room the moment
+    another service on that node is stopped, a nightly swap included.
+
+    Reservations only: memory in use outside the swarm, and a container
+    using more than it reserved (up to its limit), are not in these numbers.
+    A service is counted against the node its task is on. One that is not
+    running is listed under the node its host.role constraint names: `parked`
+    for 0/0, `waiting` for a service that wants more tasks than are placed.
+    A service that is not running and has no host.role constraint belongs to
+    no node and appears in neither list.
+    """
+    rows = {}
+    for n in swarm['nodes'].values():
+        key = n['role'] or n['short']
+        rows[key] = dict(node=key, short=n['short'], mem=n.get('mem', 0), cpus=n.get('cpus', 0.0),
+                         res_mem=0, res_cpus=0.0, tasks=0, parked=[], waiting=[])
+        # False when the manager has no resources on record for the node:
+        # free cannot be worked out, so nothing is said about what fits.
+        rows[key]['known'] = bool(rows[key]['mem'] or rows[key]['cpus'])
+    for svc in swarm['services'].values():
+        placed = [n for n in svc.get('nodes', []) if n]         # a Pending task has no node
+        for node in placed:
+            if node in rows:
+                rows[node]['res_mem'] += svc.get('res_mem', 0)
+                rows[node]['res_cpus'] += svc.get('res_cpus', 0.0)
+                rows[node]['tasks'] += 1
+        home = rows.get(svc.get('constraint') or '')
+        if home is None:
+            continue
+        m = re.match(r'^(\d+)/(\d+)', svc.get('replicas') or '')
+        if status_of(svc.get('replicas')) == PARKED:
+            home['parked'].append(svc)
+        elif m and int(m.group(2)) > len(placed):
+            home['waiting'].append(svc)
+    for row in rows.values():
+        row['free_mem'] = row['mem'] - row['res_mem']
+        row['free_cpus'] = row['cpus'] - row['res_cpus']
+        reserving = [s for s in row['parked'] if s.get('res_mem') or s.get('res_cpus')]
+        row['parked_mem'] = sum(s.get('res_mem', 0) for s in reserving)
+        row['parked_cpus'] = sum(s.get('res_cpus', 0.0) for s in reserving)
+    return [rows[k] for k in sorted(rows)]
+
+
+def shortfall(need_mem, need_cpus, row):
+    """How a reservation exceeds what is free on a node, in words, or ''
+    when it fits. Memory and CPUs are checked separately: the scheduler
+    refuses a task that is over on either."""
+    over = []
+    if need_mem and need_mem > row['free_mem']:
+        over.append(f'{gib(need_mem)} of memory where {gib(max(row["free_mem"], 0))} is free')
+    if need_cpus and need_cpus > row['free_cpus']:
+        over.append(f'{need_cpus:g} CPUs where {max(row["free_cpus"], 0):g} are free')
+    return ' and '.join(over)
 
 
 def config_refs(name, instances):
@@ -1036,6 +1141,28 @@ def judge(swarm, instances, rep):
         if st == 'Up' and svc['constraint'] and svc['nodes'] and any(n != svc['constraint'] for n in svc['nodes']):
             rep.diff(f'placement / {short} / {svc["constraint"]}: constrained there but running on {svc["node"]}')
 
+    # Capacity. A service that is not running needs its reservation to fit
+    # in what is free on the node it is pinned to, or its task stays Pending:
+    # harmless until something else on that node stops, when the Pending task
+    # takes the room and the service that stopped cannot come back. Said per
+    # service that would not fit on its own, and once per node whose parked
+    # services could not all return together (what a stack deploy from a file
+    # that still says replicas: 1 would ask for).
+    for row in capacity_of(swarm):
+        if not row['known']:
+            continue
+        for svc in row['parked'] + row['waiting']:
+            over = shortfall(svc.get('res_mem', 0), svc.get('res_cpus', 0.0), row)
+            if over:
+                rep.warn(f'capacity / {short_name(svc["name"])} / no room: {status_of(svc["replicas"])}, pinned to '
+                         f'{row["node"]}; reserves {over} to reserve; it cannot start there until something else stops')
+        reserving = [s for s in row['parked'] if s.get('res_mem') or s.get('res_cpus')]
+        over = shortfall(row['parked_mem'], row['parked_cpus'], row)
+        if over and len(reserving) > 1:
+            names = ', '.join(short_name(s['name']) for s in reserving)
+            rep.warn(f'capacity / {row["node"]} / parked: its {len(reserving)} parked services with a reservation '
+                     f'together reserve {over} to reserve, so they cannot all be started again there: {names}')
+
     # Endpoint vs config: the main store the server reports should be the
     # config's main store, and every served dataset should come from a store
     # the config names.
@@ -1151,7 +1278,7 @@ def write_csv(path, swarm, instances, notes):
     cols = instance_columns(instances)
     header = ['neo4j service', 'Status', 'neo4j version', 'node', 'running on', 'since', 'serves', 'served by',
               'uuid', 'dvid node', 'mutation id', 'captured', 'pre / post', 'data dir',
-              'heap', 'page cache', 'memory limit'] + cols + ['notes']
+              'heap', 'page cache', 'memory limit', 'memory reserved', 'cpus reserved'] + cols + ['notes']
     rows = []
     for svc in neo4j_rows(swarm, instances):
         name = svc['name']
@@ -1169,7 +1296,7 @@ def write_csv(path, swarm, instances, notes):
         rows.append([short, display_status(svc, instances), version_of(svc['image']), svc['constraint'],
                      svc['node'], svc.get('since', ''), join('served'), served_by(svc, instances),
                      join('uuid'), ', '.join(dvid_state(m)[0] for m in metas), join('mutation'), join('captured'),
-                     pre_post, svc.get('data_dir', ''), *memory_of(svc)]
+                     pre_post, svc.get('data_dir', ''), *memory_of(svc), *reservation_of(svc)]
                     + [marks[c] for c in cols] + [notes.get(short, '')])
     # The http row from the original sheet: service status per instance.
     http_row = ['http server (neuprinthttp service)'] + [''] * (len(header) - len(cols) - 2)
@@ -1191,7 +1318,7 @@ def write_csv(path, swarm, instances, notes):
         w.writerow(['serves, uuid, mutation id, captured and pre / post come from each running store\'s :Meta node (dataset:tag, uuid, latestMutationId, the mutation half of lastDatabaseEdit, totalPreCount / totalPostCount), read over the swarm network.'])
         w.writerow(['dvid node is the Locked flag of the uuid in its DVID repo (GET /api/repo/<uuid>/info on the server the config names for its skeletons): locked, or UNLOCKED with the number of repo mutations since the build; blank when no config names a DVID server for the dataset:tag.'])
         w.writerow(['served by lists the public endpoints whose config names this store and whose /api/dbmeta/datasets includes a dataset:tag it holds.'])
-        w.writerow(['data dir is the volume (or host path) mounted at /data. heap, page cache and memory limit are configured, not measured: the first two from the service environment (NEO4J_*_memory_heap_max__size, NEO4J_*_memory_pagecache_size), the last from the swarm resource limit.'])
+        w.writerow(['data dir is the volume (or host path) mounted at /data. heap, page cache and memory limit are configured, not measured: the first two from the service environment (NEO4J_*_memory_heap_max__size, NEO4J_*_memory_pagecache_size), the last from the swarm resource limit. memory reserved and cpus reserved are the swarm reservation for each task: what the scheduler sets aside on the node, and what a parked service would need there to start again.'])
 
 
 def load_notes(path):
@@ -1245,6 +1372,37 @@ def print_provenance(rep, swarm, instances):
         rep(f'  {served:<{w}} {short:<{ws}} {(m["uuid"] or "")[:8]:<9} {cell} {m.get("mutation") or "":<12} {m.get("captured") or ""}')
 
 
+def print_capacity(rep, swarm):
+    """Installed, reserved and free on each node, and what its parked
+    services would reserve. See capacity_of for what the figures mean."""
+    s = rep.s
+    rows = capacity_of(swarm)
+    if not any(r['known'] for r in rows):
+        return                                                      # the manager reported no node resources
+    rep.heading('--- capacity: what the swarm has reserved on each node ---')
+    rep(s.dim(f'  {"node":<9} {"memory":>9} {"reserved":>9} {"free":>9}   {"cpus":>5} {"reserved":>8} {"free":>5}   '
+              f'{"tasks":>5}  parked (would reserve)'))
+    for r in rows:
+        if not r['known']:
+            rep(f'  {r["node"]:<9} {s.dim("resources not reported by the manager")}')
+            continue
+        tight = bool(shortfall(r['parked_mem'], r['parked_cpus'], r)) or any(
+            shortfall(v.get('res_mem', 0), v.get('res_cpus', 0.0), r) for v in r['waiting'])
+        free_m, free_c = f'{gib(r["free_mem"]):>9}', f'{r["free_cpus"]:>5g}'
+        if tight:
+            free_m, free_c = s.yellow(free_m), s.yellow(free_c)
+        if r['parked']:
+            parked = f'{len(r["parked"])}'
+            if r['parked_mem'] or r['parked_cpus']:
+                parked += f' ({gib(r["parked_mem"])}, {r["parked_cpus"]:g} CPUs)'
+        else:
+            parked = s.dim('-')
+        rep(f'  {r["node"]:<9} {gib(r["mem"]):>9} {gib(r["res_mem"]):>9} {free_m}   '
+            f'{r["cpus"]:>5g} {r["res_cpus"]:>8g} {free_c}   {r["tasks"]:>5}  {parked}')
+    rep(s.dim('  reserved: the reservations of the tasks placed on the node. free: what a new task can still'))
+    rep(s.dim('  reserve there. Memory used outside the swarm, or above a reservation, is not counted.'))
+
+
 def print_report(rep, swarm, instances, manager, show_meta):
     s = rep.s
     rep.heading('--- swarm nodes ---')
@@ -1254,6 +1412,7 @@ def print_report(rep, swarm, instances, manager, show_meta):
         state = f'{n["state"]}/{n["availability"]}'
         state_s = s.green(state) if state == 'ready/active' else s.red(state)
         rep(f'  {role:<9} {n["short"]:<8} {kind:<8} {state_s}')
+    print_capacity(rep, swarm)
 
     cols = instance_columns(instances)
     rep.heading('--- neo4j services ---')
