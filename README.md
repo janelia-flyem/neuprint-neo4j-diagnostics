@@ -588,7 +588,7 @@ others:
 
 | source | from | gives |
 |---|---|---|
-| **swarm** | `docker service ls / inspect / ps`, `docker node ls`, `docker inspect` of the running tasks, all on the manager | replicas (Up, Down 0/0, Not deployed), image tag = Neo4j version, `host.role` placement constraint, the node(s) the task is actually on and when it started, the `/data` volume, heap and page cache settings, the swarm memory limit |
+| **swarm** | `docker service ls / inspect / ps`, `docker node ls`, `docker inspect` of the running tasks, all on the manager | replicas (Up, Parked = 0/0, Not deployed), image tag = Neo4j version, `host.role` placement constraint, the node(s) the task is actually on and when it started, the `/data` volume, heap and page cache settings, the swarm memory limit |
 | **configs** | `/opt/conf/<instance>/conf/config.json`, read over ssh **from the node each neuprinthttp runs on** | main store (**M**) and every `mainstore-alternatives` entry (**A**), each with its `database` key if any; credentials held in memory for the Meta pass and never written |
 | **endpoints** | `https://neuprint-<x>.janelia.org/api/{version,dbmeta/database,dbmeta/datasets}` | what each instance serves, from outside |
 | **meta** | `MATCH (m:Meta) RETURN m.dataset, m.tag, m.uuid, m.hideDataSet, m.totalPreCount, m.totalPostCount, m.latestMutationId, m.lastDatabaseEdit` (as one pipe-joined string), via `cypher-shell` in one throwaway container on the probe node, over the swarm overlay network | `dataset:tag` per running store — the only way to tell `wasp3:v0.8` from `wasp3:v0.0`, whose uuid and lastDatabaseEdit are identical — plus hidden, uuid, synapse counts, the newest DVID mutation the build saw and when |
@@ -653,7 +653,7 @@ handed to a shell function that sets cypher-shell's environment. At no point
 is a password an argument that `ps` on any host could show.
 
 **Verdicts.** `DIFF` is an inconsistency between two sources: a config points
-at a service that is Down or does not exist; a service is Up but no config
+at a service that is Parked or does not exist; a service is Up but no config
 references it (the table calls it `Up (unused)`); a service is Degraded, with
 fewer replicas running than it asks for, whether or not a config names it;
 a service is Up but **nothing answers on bolt**, or bolt answers
@@ -702,7 +702,7 @@ Both files are gitignored: they name internal hosts.
 
 | column | from | why |
 |---|---|---|
-| `Status` | `docker service ls`, plus the configs and `:Meta` | `Up`, `Degraded (n/m)`, `Down (0/0)`, `Not deployed`; `Up (unused)` for an Up store that no neuprinthttp config names, so nothing reads it (an old store left running as a fallback after a cutover, or one never wired in); and `Hidden` for an Up store whose Meta has `hideDataSet=true`, which runs and is served but is not listed by neuPrintExplorer. The judge treats both as Up: an unused store also gets the "unreferenced" DIFF, while hiding is a choice, not a fault. `Up (unused)` is not shown while any config.json is unreadable. |
+| `Status` | `docker service ls`, plus the configs and `:Meta` | `Up`, `Degraded (n/m)`, `Parked`, `Not deployed`; `Parked` for a service scaled to zero on purpose (0/0: none wanted, none running), which is a choice, whereas one that should run and does not is `Degraded (0/n)`; `Up (unused)` for an Up store that no neuprinthttp config names, so nothing reads it (an old store left running as a fallback after a cutover, or one never wired in); and `Hidden` for an Up store whose Meta has `hideDataSet=true`, which runs and is served but is not listed by neuPrintExplorer. The judge treats both as Up: an unused store also gets the "unreferenced" DIFF, while hiding is a choice, not a fault. `Up (unused)` is not shown while any config.json is unreadable. |
 | `running on` | `docker service ps` | the node the task is actually on (every node, if a service has more than one task); `node` is the `host.role` placement constraint, blank when the constraint is of another kind. A mismatch is a DIFF. |
 | `since` | the running task's `Status.Timestamp` | when the container last (re)started. `neo4j-fib19` had been Up for weeks while dead on bolt; this is how long. |
 | `serves` | `Meta.dataset:tag` | what the store holds. Names lie: `neo4j-wasp` holds `wasp3:v0.8`, `neo4j-wasp-calver` holds `wasp3:v0.0`. |

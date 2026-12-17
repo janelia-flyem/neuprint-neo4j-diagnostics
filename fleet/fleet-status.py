@@ -25,7 +25,7 @@ wasp3:v0.0, whose uuid and lastDatabaseEdit are identical.
 Where the facts come from, and how far each one is trusted
 ----------------------------------------------------------
   swarm      `docker service ls / inspect / ps` and `docker node ls` on the
-             manager. Replicas (1/1 Up, 0/0 Down), image tag (the Neo4j
+             manager. Replicas (1/1 Up, 0/0 Parked), image tag (the Neo4j
              version), placement constraint (where it should run) and the
              node its task is on (where it does run).
   configs    /opt/conf/<instance>/conf/config.json, read from the node each
@@ -54,7 +54,7 @@ skipped, not guessed.
 What the verdicts mean
 ----------------------
   DIFF  something is inconsistent between two sources and should be looked
-        at: a config points at a service that is Down or does not exist; a
+        at: a config points at a service that is Parked or does not exist; a
         service is Up but no config references it (the table calls it
         "Up (unused)"); a service is Degraded, with fewer replicas running
         than it asks for; a service is Up but
@@ -146,6 +146,11 @@ INSTANCE_ORDER = ['public', 'test', 'test-bak', 'pre', 'cns', 'examples',
 
 # Table status of a store that runs but that no neuprinthttp config names.
 UNUSED = 'Up (unused)'
+
+# Status of a service scaled to zero (0/0): the swarm wants no copy and runs
+# none, so the service is doing what it was told. It is not "down": a service
+# that should run and does not reads Degraded (0/1).
+PARKED = 'Parked'
 
 
 # ---- remote plumbing --------------------------------------------------------
@@ -388,10 +393,13 @@ def served_by(svc, instances):
 
 
 def status_of(replicas):
+    """Status from the replicas column of docker service ls, which reads
+    running/wanted. 0/0 is Parked (see PARKED), n/n is Up, and anything else
+    is Degraded, including 0/1: wanted, and not running."""
     if replicas is None:
         return 'Not deployed'
     if re.match(r'^0/0', replicas):
-        return 'Down (0/0)'
+        return PARKED
     if re.match(r'^(\d+)/\1$', replicas) and not replicas.startswith('0/'):
         return 'Up'
     return f'Degraded ({replicas})'
@@ -1178,7 +1186,7 @@ def write_csv(path, swarm, instances, notes):
         w.writerows(rows)
         w.writerow([])
         w.writerow(['Key: M = main server in the config; A = entry in mainstore-alternatives.'])
-        w.writerow([f'Status is from docker service ls: Up = n/n replicas; {UNUSED} = Up but no neuprinthttp config names it, so nothing reads it; Hidden = Up but Meta.hideDataSet is true, so neuPrintExplorer does not list it; Degraded (n/m) = fewer replicas running than asked for; Down (0/0) = scaled to zero; Not deployed = named by a config but not a swarm service.'])
+        w.writerow([f'Status is from docker service ls: Up = n/n replicas; {UNUSED} = Up but no neuprinthttp config names it, so nothing reads it; Hidden = Up but Meta.hideDataSet is true, so neuPrintExplorer does not list it; Degraded (n/m) = fewer replicas running than asked for; {PARKED} = scaled to zero on purpose (0/0: none wanted, none running); Not deployed = named by a config but not a swarm service.'])
         w.writerow(['neo4j version is the image tag from docker service ls (blank = not deployed). node is the host.role placement constraint; running on is the node the task is actually on; since is the date the running task started.'])
         w.writerow(['serves, uuid, mutation id, captured and pre / post come from each running store\'s :Meta node (dataset:tag, uuid, latestMutationId, the mutation half of lastDatabaseEdit, totalPreCount / totalPostCount), read over the swarm network.'])
         w.writerow(['dvid node is the Locked flag of the uuid in its DVID repo (GET /api/repo/<uuid>/info on the server the config names for its skeletons): locked, or UNLOCKED with the number of repo mutations since the build; blank when no config names a DVID server for the dataset:tag.'])
@@ -1259,7 +1267,7 @@ def print_report(rep, swarm, instances, manager, show_meta):
         running = status_of(svc['replicas']) == 'Up'                # whatever the table calls it
         st_s = f'{st:<14}'                                          # as wide as "Degraded (0/1)"
         st_s = (s.green(st_s) if st == 'Up' else s.yellow(st_s) if st in ('Hidden', UNUSED)
-                else s.dim(st_s) if st.startswith('Down') else s.red(st_s))
+                else s.dim(st_s) if st == PARKED else s.red(st_s))
         refs = []
         for c in cols:
             inst = instances[c]
