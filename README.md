@@ -550,6 +550,7 @@ swarm has already promised away.
 ```bash
 export NEUPRINT_JWT=<your token>
 ./fleet/fleet-status.py                                    # full run
+./fleet/fleet-status.py NODE                               # the same run, showing one node only
 ./fleet/fleet-status.py --no-meta                          # skip the cypher-shell pass
 ./fleet/fleet-status.py --no-endpoints                     # skip the https probes (no token needed)
 ./fleet/fleet-status.py --no-dvid                          # skip asking DVID whether each uuid is locked
@@ -558,6 +559,7 @@ export NEUPRINT_JWT=<your token>
 ./fleet/fleet-status.py --no-report                        # terminal only, nothing under results/
 ./fleet/fleet-status.py --manager HOST --probe-node HOST --user NAME     # override the defaults
 pixi run fleet --no-meta                                   # any of the above, under pixi
+pixi run fleet NODE --no-meta                              # e.g. one node, without the container
 ```
 
 `--color` and `--baseline` work as in every other tool here (see `common/`).
@@ -715,6 +717,29 @@ so a node can be short of memory with room left to reserve. The table is
 read from the running swarm, not from the stack file, so it also counts a
 service the file no longer has.
 
+**One node.** `fleet-status.py NODE` answers "what is going on with this
+node": `NODE` is a `host.role` label or a hostname, short or full. The
+report then has that node's row in the node and capacity tables, the stores
+pinned to it or running on it, the neuprinthttp instances that run on it,
+and the findings that involve any of those. The `configs` column still
+names every instance that reads a store, wherever the instance runs.
+
+The run is not narrowed, only the report. Whether a store on this node is
+referenced depends on configs that live on other nodes, and whether its
+`dataset:tag` is held twice depends on stores elsewhere, so every source is
+read in full and the verdicts are the ones a full run gives. A finding that
+involves two nodes (a front end on one pointing at a parked store on the
+other) shows in both views, and one about the probe shows in every view. A
+DVID server that could not be asked is a data source, not a swarm node,
+even where the two share a host name: its warning names the stores whose
+uuid was looked up there and the instances whose skeleton source was, and
+shows only in the views of the nodes that have one of them. The last line of the report
+says how many findings were left out. The exit status counts only the
+differences shown, and the report files are named
+`fleet-<stamp>-<node>.txt` and `.csv`, so a one-node sheet is never taken
+for the map of the whole fleet. A name that is no node of the swarm exits 2
+and lists the nodes.
+
 **Provenance.** The report's provenance section lists, per running store,
 the DVID node it was built from and that node's state in its repo. Two
 lessons paid for this: a release tag and the nightly of the same dataset
@@ -766,7 +791,8 @@ Baseline patterns suggested under the findings end in a colon, so that a
 pattern for `neo4j-fish2` does not also accept `neo4j-fish2-v0_7`.
 
 Exit 0 when consistent, 1 when any `DIFF` remains after the baseline, 2 when
-the swarm could not be queried or no token is set without `--no-endpoints`.
+the swarm could not be queried, no token is set without `--no-endpoints`, or
+the node named on the command line is not in the swarm.
 
 ## `regression/` — did a specific fix land?
 

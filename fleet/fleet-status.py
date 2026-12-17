@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-fleet-status.py [options]
+fleet-status.py [NODE] [options]
 
 One picture of every neuPrint dataset across the swarm: which neo4j services
 exist, where they run, what version they are, which neuprinthttp instances
@@ -8,6 +8,7 @@ point at them, what those instances actually serve, and which dataset:tag
 each running neo4j holds. Then the places where those disagree.
 
     ./fleet-status.py                           # full run, report + CSV
+    ./fleet-status.py NODE                      # the same run, showing one node only
     ./fleet-status.py --no-meta                 # skip the cypher-shell pass
     ./fleet-status.py --no-dvid                 # skip asking DVID about each uuid
     ./fleet-status.py --notes-from old-map.csv  # carry the Notes column over
@@ -92,6 +93,22 @@ What the verdicts mean
         not running and whose reservation no longer fits on the node it is
         pinned to, a node whose parked services could not all be started
         again together.
+
+One node
+--------
+Name a node (its host.role label or its hostname) to see only what concerns
+it: its row in the node and capacity tables, the stores pinned to it or
+running on it, the neuprinthttp instances that run on it, and the findings
+that involve any of those. A finding that involves two nodes, such as a
+front end on one pointing at a parked store on the other, shows in both
+views. A DVID server that could not be asked is not a swarm node, even
+where it shares a node's host name: its warning lists the stores and
+instances it leaves unchecked and shows where one of them is. The run
+itself is unchanged: every source is still read in full,
+because whether a store here is referenced, or holds a dataset:tag that
+another store also holds, depends on what is on the other nodes. The last
+line says how many findings were left out, the exit status counts only the
+differences shown, and the report files carry the node in their names.
 
 Outputs
 -------
@@ -1059,11 +1076,24 @@ def collect_dvid(swarm, instances, rep):
     for inst in instances.values():
         for d in (inst.get('dvid') or {}).values():
             d['resolved'] = resolved.get(d['server'], {}).get(d['node'])
+    # A server that could not be asked: kept with the stores whose uuid was
+    # looked up there and the instances whose skeleton source was, so the
+    # judge can say what is left unchecked and a one-node view can tell
+    # whether any of it is its own. A DVID server is a data source, not a
+    # swarm node, even where the two share a host name.
+    swarm['dvid_failures'] = []
     for server in servers:
         errs = {r['error'] for r in resolved[server].values() if r.get('error')}
         for err in sorted(errs):
-            n = sum(1 for r in resolved[server].values() if r.get('error') == err)
-            rep.warn(f'dvid / {dvid_host(server)} / {err}: {n} node lookup(s) on this DVID server failed, so those uuids are not checked')
+            specs = {spec for spec, r in resolved[server].items() if r.get('error') == err}
+            stores = sorted({short_name(svc['name']) for svc in swarm['services'].values()
+                             for m in svc.get('meta') or []
+                             if (source.get(m['served']) or source.get(m['dataset'])) == server and m['uuid'] in specs})
+            users = sorted({inst['instance'] for inst in instances.values()
+                            for d in (inst.get('dvid') or {}).values()
+                            if d['server'] == server and d['node'] in specs})
+            swarm['dvid_failures'].append(dict(server=dvid_host(server), error=err, lookups=len(specs),
+                                               stores=stores, instances=users))
     return checked, len(servers)
 
 
@@ -1094,11 +1124,29 @@ def short_name(service):
     return service[len(STACK) + 1:] if (service or '').startswith(STACK + '_') else (service or '?')
 
 
-def judge(swarm, instances, rep):
+def judge(swarm, instances, rep, scope=None):
     """Every finding is written `<kind> / <who> / <what>: <detail>`, so the
-    part before the colon is unique and can be pasted into a baseline file."""
+    part before the colon is unique and can be pasted into a baseline file.
+    The scope of a one-node view changes no verdict, only which names a
+    finding that covers several things spells out."""
     services = swarm['services']
     neo4j = {n: s for n, s in services.items() if n.startswith(NEO4J_PREFIX)}
+
+    # DVID servers that could not be asked, with what that leaves unchecked.
+    # The names are remembered under the finding's key: the server in the
+    # key is not a swarm node, so a one-node view goes by them instead.
+    mine = scope_names(swarm, instances, scope)[1] if scope else None
+    for f in swarm.get('dvid_failures', []):
+        key = f'dvid / {f["server"]} / {f["error"]}'
+        covers = set(f['stores']) | set(f['instances'])
+        swarm.setdefault('finding_names', {})[key.split(': ', 1)[0]] = covers
+        narrow = mine is not None and covers & mine
+        stores = [n for n in f['stores'] if not narrow or n in mine]
+        users = [n for n in f['instances'] if not narrow or n in mine]
+        what = ([f'the uuid of {", ".join(stores)}'] if stores else []) + (
+            [f'the skeleton source in the config of {", ".join(users)}'] if users else [])
+        rep.warn(f'{key}: {f["lookups"]} node lookup(s) on this DVID server failed, so those uuids are not checked'
+                 + (f': {"; ".join(what)}' if what else ''))
 
     # Which configs reference each neo4j service, and as what.
     referenced = {n: [] for n in neo4j}
@@ -1249,6 +1297,108 @@ def judge(swarm, instances, rep):
                 rep.diff(f'endpoint / {host} / {ds}: held by a store in its config, but not served')
 
 
+# ---- one-node view ----------------------------------------------------------
+
+def endpoint_host(instance):
+    """public -> neuprint; pre -> neuprint-pre."""
+    return 'neuprint' if instance == 'public' else f'neuprint-{instance}'
+
+
+def scope_of(swarm, instances, wanted):
+    """The one-node view asked for on the command line, or None when
+    `wanted` names no node of the swarm. A node answers to its host.role
+    label and to its hostname, short or full.
+
+    The view narrows what is shown, never what is collected: whether a store
+    here is referenced depends on configs that live on other nodes, and
+    whether its dataset:tag is held twice depends on stores elsewhere, so a
+    run that looked at one node only would get both wrong.
+
+    In scope are the services pinned to the node or running on it, and the
+    neuprinthttp instances that run on it.
+    """
+    want = hostname_short(wanted).lower()
+    for n in swarm['nodes'].values():
+        key = n['role'] or n['short']
+        aliases = {a.lower() for a in (n['role'], n['short']) if a}
+        if want not in aliases:
+            continue
+        services = {name for name, svc in swarm['services'].items()
+                    if svc['constraint'] == key or key in svc['nodes']}
+        insts = {i['instance'] for i in instances.values()
+                 if hostname_short(i['node']).lower() in aliases}
+        return dict(node=key, short=n['short'], services=services, instances=insts)
+    return None
+
+
+def store_in_scope(svc, instances, scope):
+    """A swarm service by where it is pinned or runs. A store that some
+    config names but the swarm does not have belongs to no node, so it is
+    shown with the instances here that name it."""
+    if scope is None or svc['name'] in scope['services']:
+        return True
+    return svc.get('replicas') is None and any(
+        who in scope['instances'] for who, _ in config_refs(svc['name'], instances))
+
+
+def scope_names(swarm, instances, scope):
+    """(known, mine, covers): every name a finding can carry before its
+    colon, the ones that belong to this node, and, for the findings whose
+    key does not name what they are about, the names they cover. Names are
+    service short names, instance names and their endpoint hosts, node
+    labels and hostnames, and the dataset:tags and uuid prefixes read from
+    the stores."""
+    known, mine = set(), set()
+
+    def add(names, here):
+        names = [n for n in names if n]
+        known.update(names)
+        if here:
+            mine.update(names)
+
+    for n in swarm['nodes'].values():
+        add([n['role'], n['short']], (n['role'] or n['short']) == scope['node'])
+    for svc in neo4j_rows(swarm, instances) + [v for k, v in swarm['services'].items()
+                                               if not k.startswith(NEO4J_PREFIX)]:
+        here = store_in_scope(svc, instances, scope)
+        add([short_name(svc['name'])], here)
+        for m in svc.get('meta') or []:
+            add([m.get('served'), (m.get('uuid') or '')[:8]], here)
+    for inst in instances.values():
+        add([inst['instance'], endpoint_host(inst['instance'])], inst['instance'] in scope['instances'])
+    return known, mine, swarm.get('finding_names', {})
+
+
+def finding_in_scope(text, known, mine, covers=None):
+    """Whether a finding belongs in a one-node view. Findings are written
+    `<kind> / <who> / <what>: <detail>`; one stays unless the names before
+    its colon are all somebody else's. So a finding that names nothing the
+    fleet knows stays, and so does anything about the probe, which decides
+    whether any store was read.
+
+    A DVID server that could not be asked is the exception to reading the
+    key: `dvid / <server> / <error>` names a data source, which is not a
+    swarm node even when it shares a node's host name. Such a finding goes
+    by the stores and instances it covers (see judge), so it shows on the
+    nodes that have one of them and nowhere else."""
+    key = text.split(': ', 1)[0]
+    parts = [t.strip() for t in key.split(' / ')]
+    if parts[0] == 'probe':
+        return True
+    names = (covers or {}).get(key, parts[1:])
+    named = [t for t in names if t in known]
+    return not named or any(t in mine for t in named)
+
+
+def apply_scope(rep, swarm, instances, scope):
+    """Drop the findings that concern only other nodes. Returns how many."""
+    names = scope_names(swarm, instances, scope)
+    before = len(rep.findings) + len(rep.accepted)
+    rep.findings = [(sev, text) for sev, text in rep.findings if finding_in_scope(text, *names)]
+    rep.accepted = [(text, pat) for text, pat in rep.accepted if finding_in_scope(text, *names)]
+    return before - len(rep.findings) - len(rep.accepted)
+
+
 # ---- outputs ----------------------------------------------------------------
 
 def instance_columns(instances):
@@ -1257,12 +1407,12 @@ def instance_columns(instances):
     return known + extra
 
 
-def neo4j_rows(swarm, instances):
+def neo4j_rows(swarm, instances, scope=None):
     """Every neo4j service that should appear in the table: the ones the
     swarm has, plus the ones some config names but the swarm does not have.
     The latter get a placeholder whose status reads "Not deployed", so a
     retired or never-created store still shows up as a row (with its M/A
-    marks) instead of only as a finding."""
+    marks) instead of only as a finding. With a scope, only that node's."""
     rows = {n: s for n, s in swarm['services'].items() if n.startswith(NEO4J_PREFIX)}
     for inst in instances.values():
         stores = [inst.get('main')] + list(inst.get('alternatives', []))
@@ -1271,16 +1421,16 @@ def neo4j_rows(swarm, instances):
             if svc and svc.startswith(NEO4J_PREFIX) and svc not in rows:
                 rows[svc] = dict(name=svc, replicas=None, image='', constraint='', node='',
                                  state='', networks=[], vips={}, meta=None)
-    return [rows[n] for n in sorted(rows)]
+    return [rows[n] for n in sorted(rows) if store_in_scope(rows[n], instances, scope)]
 
 
-def write_csv(path, swarm, instances, notes):
+def write_csv(path, swarm, instances, notes, scope=None):
     cols = instance_columns(instances)
     header = ['neo4j service', 'Status', 'neo4j version', 'node', 'running on', 'since', 'serves', 'served by',
               'uuid', 'dvid node', 'mutation id', 'captured', 'pre / post', 'data dir',
               'heap', 'page cache', 'memory limit', 'memory reserved', 'cpus reserved'] + cols + ['notes']
     rows = []
-    for svc in neo4j_rows(swarm, instances):
+    for svc in neo4j_rows(swarm, instances, scope):
         name = svc['name']
         short = name[len(STACK) + 1:]
         marks = {c: '' for c in cols}
@@ -1312,6 +1462,9 @@ def write_csv(path, swarm, instances, notes):
         w.writerow(header)
         w.writerows(rows)
         w.writerow([])
+        if scope:
+            w.writerow([f'One-node view: only the stores pinned to or running on {scope["node"]} ({scope["short"]}). '
+                        'The M/A columns still cover every neuprinthttp instance, wherever it runs.'])
         w.writerow(['Key: M = main server in the config; A = entry in mainstore-alternatives.'])
         w.writerow([f'Status is from docker service ls: Up = n/n replicas; {UNUSED} = Up but no neuprinthttp config names it, so nothing reads it; Hidden = Up but Meta.hideDataSet is true, so neuPrintExplorer does not list it; Degraded (n/m) = fewer replicas running than asked for; {PARKED} = scaled to zero on purpose (0/0: none wanted, none running); Not deployed = named by a config but not a swarm service.'])
         w.writerow(['neo4j version is the image tag from docker service ls (blank = not deployed). node is the host.role placement constraint; running on is the node the task is actually on; since is the date the running task started.'])
@@ -1348,11 +1501,11 @@ def dvid_state(m):
     return (f'UNLOCKED{since}', 'unlocked')
 
 
-def print_provenance(rep, swarm, instances):
+def print_provenance(rep, swarm, instances, scope=None):
     """Which DVID node each running store was built from, and its state there."""
     s = rep.s
     rows = []
-    for svc in neo4j_rows(swarm, instances):
+    for svc in neo4j_rows(swarm, instances, scope):
         for m in svc.get('meta') or []:
             rows.append((m['served'], svc['name'][len(STACK) + 1:], m))
     if not rows:
@@ -1372,11 +1525,11 @@ def print_provenance(rep, swarm, instances):
         rep(f'  {served:<{w}} {short:<{ws}} {(m["uuid"] or "")[:8]:<9} {cell} {m.get("mutation") or "":<12} {m.get("captured") or ""}')
 
 
-def print_capacity(rep, swarm):
+def print_capacity(rep, swarm, scope=None):
     """Installed, reserved and free on each node, and what its parked
     services would reserve. See capacity_of for what the figures mean."""
     s = rep.s
-    rows = capacity_of(swarm)
+    rows = [r for r in capacity_of(swarm) if scope is None or r['node'] == scope['node']]
     if not any(r['known'] for r in rows):
         return                                                      # the manager reported no node resources
     rep.heading('--- capacity: what the swarm has reserved on each node ---')
@@ -1403,20 +1556,22 @@ def print_capacity(rep, swarm):
     rep(s.dim('  reserve there. Memory used outside the swarm, or above a reservation, is not counted.'))
 
 
-def print_report(rep, swarm, instances, manager, show_meta):
+def print_report(rep, swarm, instances, manager, show_meta, scope=None):
     s = rep.s
     rep.heading('--- swarm nodes ---')
     for host, n in sorted(swarm['nodes'].items(), key=lambda kv: kv[1]['role']):
+        if scope and (n['role'] or n['short']) != scope['node']:
+            continue
         role = n['role'] or '(no label)'
         kind = 'leader' if n['leader'] else ('manager' if n['manager'] else 'worker')
         state = f'{n["state"]}/{n["availability"]}'
         state_s = s.green(state) if state == 'ready/active' else s.red(state)
         rep(f'  {role:<9} {n["short"]:<8} {kind:<8} {state_s}')
-    print_capacity(rep, swarm)
+    print_capacity(rep, swarm, scope)
 
     cols = instance_columns(instances)
     rep.heading('--- neo4j services ---')
-    rows = neo4j_rows(swarm, instances)
+    rows = neo4j_rows(swarm, instances, scope)
     w = max([24] + [len(r['name']) - len(STACK) - 1 for r in rows])
     rep(s.dim(f'  {"service":<{w}} {"status":<14} {"version":<10} {"node":<8} {"on":<8} {"since":<11} {"configs":<28} serves'))
     for svc in rows:
@@ -1449,10 +1604,14 @@ def print_report(rep, swarm, instances, manager, show_meta):
         since = f'{svc["since"]:<11}' if svc.get('since') else s.dim(f'{"-":<11}')
         rep(f'  {short:<{w}} {st_s} {version_of(svc["image"]):<10} {svc["constraint"]:<8} {on} {since} {refs_s} {served}')
     if show_meta:
-        print_provenance(rep, swarm, instances)
+        print_provenance(rep, swarm, instances, scope)
 
     rep.heading('--- neuprinthttp instances ---')
+    if scope and not scope['instances']:
+        rep(s.dim(f'  none run on {scope["node"]}; the configs column above shows which instances read its stores'))
     for c in cols:
+        if scope and c not in scope['instances']:
+            continue
         inst = instances[c]
         svc = swarm['services'].get(inst['service']) if inst['service'] else None
         st = status_of(svc['replicas']) if svc else 'Not deployed'
@@ -1479,6 +1638,10 @@ def print_report(rep, swarm, instances, manager, show_meta):
 
 def main(argv):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('node', nargs='?', metavar='NODE',
+                   help='show one node only: its stores, its neuprinthttp instances, its capacity row and the '
+                        'findings that involve them. A host.role label or a hostname. Everything is still '
+                        'collected, so the verdicts are the ones a full run gives')
     p.add_argument('--manager', default=DEFAULT_MANAGER, metavar='HOST',
                    help=f'swarm manager to query (default {DEFAULT_MANAGER})')
     p.add_argument('--probe-node', default=DEFAULT_PROBE_NODE, metavar='HOST',
@@ -1523,6 +1686,17 @@ def run(args, remote, token, rep):
 
     instances = collect_configs(remote, swarm, args.manager, rep)
     rep(f'configs:   {len(instances)} neuprinthttp instances read')
+    scope = None
+    if args.node:
+        scope = scope_of(swarm, instances, args.node)
+        if scope is None:
+            nodes = ', '.join(sorted(f'{n["role"]} ({n["short"]})' if n['role'] else n['short']
+                                     for n in swarm['nodes'].values()))
+            print(f'ERROR: {args.node} is not a node of this swarm. Nodes: {nodes}.', file=sys.stderr)
+            return 2
+        n_here = sum(1 for n in scope['services'] if n.startswith(NEO4J_PREFIX))
+        rep(f'scope:     {scope["node"]} ({scope["short"]}) only: {n_here} of {n_neo4j} neo4j services, '
+            f'{len(scope["instances"])} of {len(instances)} neuprinthttp instances (the whole fleet is still read)')
     collect_stale_configs(remote, swarm, instances, rep)
     if not args.no_endpoints:
         collect_endpoints(instances, token, rep)
@@ -1539,26 +1713,34 @@ def run(args, remote, token, rep):
             checked, servers = collect_dvid(swarm, instances, rep)
             rep(f'dvid:      {checked} store uuid(s) looked up on {servers} DVID server(s)')
 
-    print_report(rep, swarm, instances, args.manager, show_meta=not args.no_meta)
-    judge(swarm, instances, rep)
+    print_report(rep, swarm, instances, args.manager, show_meta=not args.no_meta, scope=scope)
+    judge(swarm, instances, rep, scope)
+    hidden = apply_scope(rep, swarm, instances, scope) if scope else 0
     d, w = rep.print_findings()
     rep('')
+    where = f' on {scope["node"]}' if scope else ''
     if d:
-        rep(f'RESULT: {rep.s.red("INCONSISTENT")} -- {d} difference(s) between what the swarm runs, '
+        rep(f'RESULT: {rep.s.red("INCONSISTENT")} -- {d} difference(s){where} between what the swarm runs, '
             'what the configs say and what is served. See findings.')
     else:
-        rep(f'RESULT: {rep.s.green("CONSISTENT")} -- every running store is referenced, every reference '
+        rep(f'RESULT: {rep.s.green("CONSISTENT")} -- every running store{where} is referenced, every reference '
             'resolves, and the endpoints serve what their stores hold.')
         if w:
             rep(rep.s.dim(f'        ({w} warning(s) above.)'))
+    if scope:
+        rep(rep.s.dim(f'        {scope["node"]} only: {hidden} finding(s) that concern other nodes are not shown. '
+                      'Run without a node for the whole fleet.'))
 
     if not args.no_report:
         from datetime import datetime
         stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
         out_dir = Path(__file__).resolve().parent.parent / 'results'
-        txt = out_dir / f'fleet-{stamp}.txt'
-        csvp = out_dir / f'fleet-{stamp}.csv'
-        write_csv(csvp, swarm, instances, load_notes(args.notes_from))
+        # A one-node report says so in its name, so it is never taken for
+        # (or passed to --notes-from as) the map of the whole fleet.
+        tag = f'-{scope["node"]}' if scope else ''
+        txt = out_dir / f'fleet-{stamp}{tag}.txt'
+        csvp = out_dir / f'fleet-{stamp}{tag}.csv'
+        write_csv(csvp, swarm, instances, load_notes(args.notes_from), scope)
         rep(rep.s.dim(f'report: {txt}'))
         rep(rep.s.dim(f'csv:    {csvp}'))
         rep.write(txt)
