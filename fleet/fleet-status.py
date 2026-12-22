@@ -10,6 +10,7 @@ each running neo4j holds. Then the places where those disagree.
     ./fleet-status.py                           # full run, report + CSV
     ./fleet-status.py NODE                      # the same run, showing one node only
     ./fleet-status.py --no-meta                 # skip the cypher-shell pass
+    ./fleet-status.py --no-memory               # skip the memory read on each node
     ./fleet-status.py --no-dvid                 # skip asking DVID about each uuid
     ./fleet-status.py --notes-from old-map.csv  # carry the Notes column over
 
@@ -31,7 +32,8 @@ Where the facts come from, and how far each one is trusted
              node its task is on (where it does run). Also what each node
              has installed and what each service reserves, which is all
              the scheduler looks at when it places a task: the capacity
-             table adds them up per node.
+             table adds them up per node. And the last few finished tasks
+             of each service, with how each ended.
   configs    /opt/conf/<instance>/conf/config.json, read from the node each
              neuprinthttp task runs on -- not from the manager, because every
              host carries copies and some are stale. The main store is the
@@ -50,6 +52,12 @@ Where the facts come from, and how far each one is trusted
              node a store was built from is locked, how many mutations the
              repo has seen since, and which node the skeletons come from.
              No DVID token is used; repo info is readable on the site network.
+  memory     the memory cgroup of each running neo4j container, read on the
+             node it runs on: the limit the kernel enforces, the anonymous
+             memory in use, how often the kernel has killed a process in it
+             for memory, and whether a java process is in it. Plain reads
+             of kernel files, with no docker command, so it also works on a
+             node where this account cannot run docker.
 
 Capacity
 --------
@@ -62,6 +70,22 @@ table shows those figures per node, with what the services parked there
 would reserve if they were started. They are reservations only: memory in
 use outside the swarm, and a container using more than it reserved, are not
 in them.
+
+Memory
+------
+A limit is a setting; whether a store fits inside it is not. A store whose
+limit is no larger than its heap plus its page cache has nothing left for
+the memory a JVM uses outside both, and once the page cache has filled the
+kernel kills it. What that looks like depends on the image. On 4.4 and later
+the container ends with the process, the swarm starts another, and a minute
+later the service reads 1/1 with a new `since` date and nothing else to show
+for it. On the 3.5 image java is not the container's first process, so the
+container stays up, the service reads 1/1, and nothing is served until
+somebody notices. The memory table has one row per running store: the limit,
+heap plus page cache as configured (starred when the limit leaves nothing
+above them), what is in use and cannot be reclaimed, the room left, the
+kernel's kill count for the container, whether java is running in it, and
+how many of the service's finished tasks were killed.
 
 Each source is collected independently. When one cannot be read the report
 says so and the others still run; a verdict that needs a missing source is
@@ -80,7 +104,8 @@ What the verdicts mean
         lists a dataset that no store behind it can explain, or omits one
         that a store behind it holds; a tagged dataset (a release) was built
         from a DVID node that is not locked, so the tag names data that can
-        still change under it.
+        still change under it; a neo4j container is up with no java process
+        in it, so the service reads 1/1 and serves nothing.
   WARN  worth knowing, not a fault: an endpoint unreachable from here, a
         config directory with no service (Not deployed), a stale config copy
         on a node that runs no neuprinthttp, a config.json that could not be
@@ -92,7 +117,10 @@ What the verdicts mean
         upstream of the store's or outside its lineage, a service that is
         not running and whose reservation no longer fits on the node it is
         pinned to, a node whose parked services could not all be started
-        again together.
+        again together, a store that was killed and replaced in the last
+        two weeks, a process killed for memory in a container that is still
+        serving, a store with under 5% of its memory limit left, a node
+        whose memory figures could not be read.
 
 One node
 --------
@@ -117,22 +145,24 @@ Outputs
         (neo4j service, Status, neo4j version, node, one M/A column per
         neuprinthttp instance, notes) plus running on, since, serves,
         served by, uuid, dvid node, mutation id, captured, pre / post,
-        data dir, heap, page cache, memory limit, memory reserved and
-        cpus reserved.
+        data dir, heap, page cache, memory limit, memory reserved, cpus
+        reserved, memory in use, memory room, oom kills, java and killed
+        tasks.
   Pass --notes-from <csv> to copy the notes column from a previous CSV by
   service name, so hand-written context survives a regeneration.
 
 Requirements and safety
 -----------------------
 Python 3 stdlib only. ssh as --user to --manager, to --probe-node and to
-each node that runs a neuprinthttp instance (defaults: the DEFAULT_*
-constants below); keys must already be in place (BatchMode, no
+each node that runs a neuprinthttp instance or a neo4j store (defaults: the
+DEFAULT_* constants below); keys must already be in place (BatchMode, no
 prompts). NEUPRINT_JWT or NEUPRINT_TOKEN for the endpoints; plain HTTP to the
 DVID servers the configs name, with no token. Read-only against
 the swarm: nothing is scaled, started, stopped or written on any host. The one
 thing it creates is one short-lived `docker run --rm` container on the probe
 node per run, and only after checking that node's kernel log and free memory
-say a container start is safe there.
+say a container start is safe there. The memory read runs no docker command
+and no container: it reads kernel files on each node.
 Passwords read from config.json are used for cypher-shell only and appear
 in no output. Exit 0 if no DIFF, 1 if any, 2 if the run could not complete.
 """
@@ -151,6 +181,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -288,7 +319,14 @@ echo "@@TASKS"
 tasks=$(docker service ps $(docker service ls -q) --no-trunc --filter desired-state=running --format '{{.ID}}'$'\t''{{.Name}}'$'\t''{{.Node}}'$'\t''{{.CurrentState}}' 2>/dev/null)
 echo "$tasks"
 echo "@@TASKTIMES"
-[ -n "$tasks" ] && docker inspect $(echo "$tasks" | cut -f1) --format '{{.ID}}'$'\t''{{.Status.State}}'$'\t''{{.Status.Timestamp}}' 2>/dev/null
+[ -n "$tasks" ] && docker inspect $(echo "$tasks" | cut -f1) --format '{{.ID}}'$'\t''{{.Status.State}}'$'\t''{{.Status.Timestamp}}'$'\t''{{with .Status.ContainerStatus}}{{.ContainerID}}{{end}}' 2>/dev/null
+# The tasks that are over, with how each ended. A store that was killed shows
+# here and nowhere else: its replacement starts with a clean record.
+echo "@@PAST"
+past=$(docker service ps $(docker service ls -q) --no-trunc --filter desired-state=shutdown --format '{{.ID}}'$'\t''{{.Name}}'$'\t''{{.Node}}' 2>/dev/null)
+echo "$past"
+echo "@@PASTSTATUS"
+[ -n "$past" ] && docker inspect --type task $(echo "$past" | cut -f1) --format '{{.ID}}'$'\t''{{.Status.State}}'$'\t''{{.Status.Timestamp}}'$'\t''{{with .Status.ContainerStatus}}{{.ExitCode}}{{end}}' 2>/dev/null
 echo "@@NETWORKS"
 docker network ls --no-trunc --format '{{.ID}}'$'\t''{{.Name}}'
 """
@@ -315,8 +353,8 @@ docker network ls --no-trunc --format '{{.ID}}'$'\t''{{.Name}}'
     for name, replicas, image in sections.get('SERVICES', []):
         services[name] = dict(name=name, replicas=replicas, image=image,
                               constraint='', node='', nodes=[], state='', networks=[], vips={},
-                              data_dir='', mem_limit='', heap='', pagecache='', since='',
-                              res_mem=0, res_cpus=0.0)
+                              data_dir='', mem_limit='', mem_limit_bytes=0, heap='', pagecache='', since='',
+                              res_mem=0, res_cpus=0.0, tasks=[], past=[])
     for fields in sections.get('INSPECT', []):
         if fields[0] == 'ENV':
             _, svc, kv = fields
@@ -343,6 +381,7 @@ docker network ls --no-trunc --format '{{.ID}}'$'\t''{{.Name}}'
                 services[name]['vips'][nid] = addr.split('/')[0]
             services[name]['data_dir'] = data_dir
             services[name]['mem_limit'] = human_bytes(limit)
+            services[name]['mem_limit_bytes'] = to_int(limit)
             # What the scheduler sets aside for each task of the service, as
             # numbers: capacity_of adds them up per node.
             services[name]['res_mem'] = to_int(res_mem)
@@ -351,7 +390,11 @@ docker network ls --no-trunc --format '{{.ID}}'$'\t''{{.Name}}'
     # host.role labels. Translate where a label exists. A service
     # with several running tasks lists every node; `since` is the oldest.
     role_of = {n['short']: n['role'] for n in nodes.values()}
-    started = {tid: ts for tid, state, ts in sections.get('TASKTIMES', []) if state == 'running'}
+    started, container = {}, {}
+    for fields in sections.get('TASKTIMES', []):
+        if len(fields) >= 3 and fields[1] == 'running':
+            started[fields[0]] = fields[2]
+            container[fields[0]] = fields[3] if len(fields) > 3 else ''
     for tid, task, node, state in sections.get('TASKS', []):
         name = re.sub(r'\.\d+$', '', task)
         if name in services:
@@ -363,6 +406,29 @@ docker network ls --no-trunc --format '{{.ID}}'$'\t''{{.Name}}'
             since = started.get(tid, '')[:10]                       # the date is enough
             if since and (not svc['since'] or since < svc['since']):
                 svc['since'] = since
+            # The container behind a running task: the memory read finds its
+            # cgroup on the node by this id.
+            if tid in started:
+                svc['tasks'].append(dict(node=role_of.get(short) or short, container=container.get(tid, '')))
+    # The tasks that are over, oldest first, each with the node it ran on and
+    # how it ended. The swarm keeps the last few of each slot and drops them
+    # all when a service is scaled to zero, so this is recent history, not a
+    # ledger.
+    listed = {f[0]: f for f in sections.get('PAST', []) if len(f) >= 2}
+    for fields in sections.get('PASTSTATUS', []):
+        tid, state, when, code = (fields + ['', '', ''])[:4]
+        entry = listed.get(tid)
+        if not entry:
+            continue
+        name = re.sub(r'\.\d+$', '', (entry[1].split() or [''])[-1])
+        if name in services:
+            short = hostname_short(entry[2]) if len(entry) > 2 else ''
+            services[name]['past'].append(dict(state=state, when=when, node=role_of.get(short) or short,
+                                               exit=to_int(code) if code.strip() else None))
+    for svc in services.values():
+        svc['past'].sort(key=lambda p: p['when'])
+    for svc in services.values():
+        svc['killed'] = killed_tasks(svc, services)
     networks = {nid: nname for nid, nname in sections.get('NETWORKS', [])}
     return dict(nodes=nodes, services=services, networks=networks)
 
@@ -396,6 +462,81 @@ def reservation_of(svc):
 
 def gib(n):
     return f'{n / 2**30:.1f}G'
+
+
+def size_bytes(text):
+    """A Neo4j memory setting ('31G', '512m', '2000M', plain bytes) -> bytes,
+    or 0 when it is unset or not a size."""
+    m = re.fullmatch(r'\s*(\d+(?:\.\d+)?)\s*([kmgt]?)(?:i?b)?\s*', text or '', re.IGNORECASE)
+    if not m:
+        return 0
+    return int(float(m.group(1)) * 1024 ** ' kmgt'.index(m.group(2).lower() or ' '))
+
+
+def task_time(when):
+    """A task timestamp as docker prints it ('2026-12-17 22:10:41.123456789
+    +0000 UTC', or RFC 3339 from the API) -> an aware datetime, or None. Both
+    forms are UTC and the first 19 characters are all that is needed."""
+    try:
+        return datetime.strptime((when or '')[:19].replace('T', ' '),
+                                 '%Y-%m-%d %H:%M:%S').replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+KILL_EXIT = 137             # 128 + SIGKILL: how a container ends when the kernel kills its main process
+NODE_EVENT_SECONDS = 15     # other services failing this close in time, on the same node, ...
+NODE_EVENT_OTHERS = 2       # ... and at least this many of them, make it the node's doing
+KILLED_WARN_DAYS = 14       # a kill this recent is a finding; an older one is only shown in the table
+
+
+def killed_tasks(svc, services):
+    """The finished tasks of a service that were killed, oldest first: the
+    task failed and its container exited with 137 (128 + SIGKILL).
+
+    For a store that is, as a rule, the kernel enforcing the container's
+    memory limit. Nothing else here shows it: the swarm starts a new task,
+    the service reads 1/1 again within a minute, and the new container's own
+    record is clean. A task the swarm stopped on purpose is `shutdown`, not
+    `failed`, even when it had to be killed after its grace period, so a
+    restart or a nightly swap is never counted.
+
+    A restart of the Docker daemon, or of the host, also ends containers
+    with a kill, but it ends every container on the node in the same second.
+    A failure that coincides with failures of other services on the same
+    node is therefore left out: it says nothing about this store."""
+    killed = []
+    for p in svc.get('past') or []:
+        if p['state'] != 'failed' or p['exit'] != KILL_EXIT:
+            continue
+        at = task_time(p['when'])
+        others = 0
+        for other in services.values():
+            if other is svc or at is None:
+                continue
+            for q in other.get('past') or []:
+                t = task_time(q['when']) if q['state'] == 'failed' and q['node'] == p['node'] else None
+                if t is not None and abs((t - at).total_seconds()) <= NODE_EVENT_SECONDS:
+                    others += 1
+                    break                                       # one per service is enough
+        if others < NODE_EVENT_OTHERS:
+            killed.append(p)
+    return killed
+
+
+def killed_text(svc):
+    """'3, last 2026-12-17' for the table and the CSV, or '' when the swarm
+    remembers no killed task of the service."""
+    killed = svc.get('killed') or []
+    return f'{len(killed)}, last {killed[-1]["when"][:10]}' if killed else ''
+
+
+def killed_recently(svc, now=None):
+    """Whether the newest killed task is within KILLED_WARN_DAYS."""
+    killed = svc.get('killed') or []
+    at = task_time(killed[-1]['when']) if killed else None
+    now = now or datetime.now(timezone.utc)
+    return at is not None and (now - at).total_seconds() <= KILLED_WARN_DAYS * 86400
 
 
 def capacity_of(swarm):
@@ -701,6 +842,156 @@ def error_line(err, rc):
              and not l.startswith('at ')]
     picked = next((l for l in lines if l.startswith('docker:')), lines[-1] if lines else f'exit {rc}')
     return re.sub(r'(?i)password\S*', 'password', picked)
+
+
+MEMORY_ROOM_WARN = 0.05     # warn when less than this share of the limit is left
+
+# Runs on a node, as the operator account, and only reads: the memory cgroup
+# of each container listed after it and the names of the processes in that
+# cgroup. No docker command, so it works on a node where the account cannot
+# run docker. Both cgroup versions and both cgroup drivers are looked for.
+MEMORY_SCRIPT = r"""
+while read -r row id; do
+  [ -n "$id" ] || continue
+  g=; v=
+  for d in "/sys/fs/cgroup/system.slice/docker-$id.scope" "/sys/fs/cgroup/docker/$id"; do
+    if [ -f "$d/memory.max" ]; then g=$d; v=2; break; fi
+  done
+  if [ -z "$g" ]; then
+    for d in "/sys/fs/cgroup/memory/docker/$id" "/sys/fs/cgroup/memory/system.slice/docker-$id.scope"; do
+      if [ -f "$d/memory.limit_in_bytes" ]; then g=$d; v=1; break; fi
+    done
+  fi
+  if [ -z "$g" ]; then printf 'MEM\t%s\tnone\n' "$row"; continue; fi
+  if [ "$v" = 2 ]; then
+    limit=$(cat "$g/memory.max" 2>/dev/null)
+    anon=$(awk '$1 == "anon" {print $2}' "$g/memory.stat" 2>/dev/null)
+    kills=$(awk '$1 == "oom_kill" {print $2}' "$g/memory.events" 2>/dev/null)
+  else
+    limit=$(cat "$g/memory.limit_in_bytes" 2>/dev/null)
+    anon=$(awk '$1 == "total_rss" {print $2}' "$g/memory.stat" 2>/dev/null)
+    kills=$(awk '$1 == "oom_kill" {print $2}' "$g/memory.oom_control" 2>/dev/null)
+  fi
+  listed=0; named=0; java=0
+  if [ -r "$g/cgroup.procs" ]; then
+    while read -r p; do
+      [ -n "$p" ] || continue
+      listed=$((listed+1))
+      c=$(cat "/proc/$p/comm" 2>/dev/null) || continue
+      named=$((named+1))
+      if [ "$c" = java ]; then java=$((java+1)); fi
+    done < "$g/cgroup.procs"
+  fi
+  printf 'MEM\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$row" "$v" "${limit:--}" "${anon:--}" "${kills:--}" "$listed" "$named" "$java"
+done <<'ROWS'
+"""
+
+
+def collect_memory(remote, swarm, rep):
+    """What every running store uses of its container's memory limit, in the
+    kernel's own figures, read on the node the container runs on.
+
+    The limit a service is given is a setting; this is the other half. A
+    store whose limit is no larger than its heap plus its page cache has no
+    room for the memory a JVM uses outside both, and once the page cache has
+    filled the kernel kills it. On 4.4 and later the container ends with the
+    process and the swarm starts a new one, so the service reads 1/1 again a
+    minute later with nothing to show for it (see killed_tasks). On the 3.5
+    image java is not the container's first process: the container stays up
+    with nothing listening, for as long as it takes someone to notice.
+
+    Per container, from its memory cgroup: the limit the kernel enforces,
+    the anonymous memory in use (heap, page cache, native: what cannot be
+    reclaimed; file cache is left out, because the kernel drops it before it
+    kills anything), how many times the kernel has killed a process in this
+    container for memory, and whether a java process is among those in it.
+
+    Each task of a neo4j service gets task['memory'] (a dict) or
+    task['memory_error'] (why not). Returns (measured, running)."""
+    by_node = {}
+    running = 0
+    for name, svc in sorted(swarm['services'].items()):
+        if not name.startswith(NEO4J_PREFIX):
+            continue
+        for task in svc.get('tasks') or []:
+            running += 1
+            task['memory'] = None
+            # The id goes into a script: take nothing but a container id.
+            if re.fullmatch(r'[0-9a-f]{12,64}', task.get('container') or '') and task.get('node'):
+                by_node.setdefault(task['node'], []).append((short_name(name), task))
+            else:
+                task['memory_error'] = 'the manager gave no container id for the task'
+    measured = 0
+    for node, entries in sorted(by_node.items()):
+        script = MEMORY_SCRIPT + ''.join(f'{i} {task["container"]}\n' for i, (_, task) in enumerate(entries)) + 'ROWS\n'
+        rc, out, err = remote.ssh(node, script)
+        if rc != 0:
+            why = remote.transport_error(rc, err) or error_line(err, rc)
+            names = ', '.join(short for short, _ in entries)
+            rep.warn(f'memory / {node} / not read: {why[:200]}; {len(entries)} store(s) there not measured: {names}')
+            for _, task in entries:
+                task['memory_error'] = f'{node} could not be read'
+            continue
+        got = {}
+        for line in out.splitlines():
+            fields = line.split('\t')
+            if fields[0] == 'MEM' and len(fields) >= 3 and fields[1].isdigit():
+                got[int(fields[1])] = fields[2:]
+        missing = []
+        for i, (short, task) in enumerate(entries):
+            fields = got.get(i)
+            if not fields or fields[0] == 'none' or len(fields) < 7:
+                task['memory_error'] = 'no memory cgroup found for its container'
+                missing.append(short)
+                continue
+            version, limit, anon, kills, listed, named, java = fields[:7]
+            limit = to_int(limit) if limit.isdigit() else 0
+            listed, named, java = to_int(listed), to_int(named), to_int(java)
+            task['memory'] = dict(
+                version=version,
+                # "max" on cgroup v2 and a number near 2^63 on v1 both mean
+                # that the container has no limit of its own.
+                limit=limit if 0 < limit < 2**60 else None,
+                anon=to_int(anon) if anon.isdigit() else None,
+                kills=to_int(kills) if kills.isdigit() else None,
+                processes=listed,
+                # Gone only when every process could be named and none is
+                # java. A process whose name cannot be read (a hardened
+                # /proc, or one that exited meanwhile) leaves it unknown
+                # rather than calling a running store dead.
+                java=('running' if java else 'gone' if listed and named == listed else 'unknown'))
+            measured += 1
+        if missing:
+            rep.warn(f'memory / {node} / no cgroup: the memory cgroup of {len(missing)} container(s) was not found there, '
+                     f'so they were not measured: {", ".join(missing)}; either the container was replaced during the run '
+                     'or the node keeps its cgroups somewhere this does not look')
+    return measured, running
+
+
+def memory_rows(swarm, instances, scope=None):
+    """One row per running neo4j container the memory pass looked at, for the
+    table, the CSV and the judge: the service, the node, the measured figures
+    and what they add up to. Empty when the pass did not run."""
+    rows = []
+    for svc in neo4j_rows(swarm, instances, scope):
+        for task in svc.get('tasks') or []:
+            if 'memory' not in task:
+                continue                                        # --no-memory
+            m = task.get('memory') or {}
+            limit, anon = m.get('limit'), m.get('anon')
+            room = limit - anon if limit is not None and anon is not None else None
+            heap, cache = size_bytes(svc.get('heap')), size_bytes(svc.get('pagecache'))
+            configured = heap + cache if heap and cache else None
+            ceiling = limit or svc.get('mem_limit_bytes') or None
+            rows.append(dict(
+                svc=svc, short=short_name(svc['name']), node=task.get('node') or '',
+                error=task.get('memory_error'), limit=limit, anon=anon, room=room,
+                share=room / limit if room is not None and limit else None,
+                kills=m.get('kills'), java=m.get('java') or 'unknown', processes=m.get('processes') or 0,
+                configured=configured,
+                # The limit leaves nothing above heap plus page cache.
+                no_headroom=bool(configured and ceiling and configured >= ceiling)))
+    return rows
 
 
 PROBE_PARALLEL = 4          # cypher-shells at once inside the probe container
@@ -1211,6 +1502,31 @@ def judge(swarm, instances, rep, scope=None):
             rep.warn(f'capacity / {row["node"]} / parked: its {len(reserving)} parked services with a reservation '
                      f'together reserve {over} to reserve, so they cannot all be started again there: {names}')
 
+    # Memory. Three things a service that reads 1/1 can hide. A store that
+    # was killed and replaced: the swarm's record of finished tasks is the
+    # only place it shows. A container that is up with no java in it: how a
+    # 3.5 store looks after a kill, serving nothing. And a store close to its
+    # limit, which is the one that will be killed next.
+    for name, svc in neo4j.items():
+        killed = svc.get('killed') or []
+        if killed and killed_recently(svc):
+            rep.warn(f'service / {short_name(name)} / killed: {len(killed)} of its last {len(svc["past"])} finished task(s) '
+                     f'ended with exit 137, the latest on {killed[-1]["when"][:16].replace("T", " ")} UTC; a store that ends '
+                     'that way was killed, as a rule by the kernel when the container reached its memory limit')
+    for r in memory_rows(swarm, instances):
+        short = r['short']
+        if r['java'] == 'gone':
+            cause = f'; the kernel has killed {r["kills"]} process(es) in it for memory' if r['kills'] else ''
+            rep.diff(f'memory / {short} / no java: the container is running but none of its {r["processes"]} process(es) '
+                     f'is java, so nothing the store holds is served{cause}')
+            continue
+        if r['kills']:
+            rep.warn(f'memory / {short} / oom kill: the kernel has killed {r["kills"]} process(es) in the running '
+                     'container for memory')
+        if r['share'] is not None and r['share'] < MEMORY_ROOM_WARN:
+            rep.warn(f'memory / {short} / room: {gib(r["anon"])} of its {gib(r["limit"])} limit is in use and cannot be '
+                     f'reclaimed, {gib(r["room"])} ({r["share"]:.1%}) left; with none left the kernel kills the store')
+
     # Endpoint vs config: the main store the server reports should be the
     # config's main store, and every served dataset should come from a store
     # the config names.
@@ -1428,11 +1744,23 @@ def write_csv(path, swarm, instances, notes, scope=None):
     cols = instance_columns(instances)
     header = ['neo4j service', 'Status', 'neo4j version', 'node', 'running on', 'since', 'serves', 'served by',
               'uuid', 'dvid node', 'mutation id', 'captured', 'pre / post', 'data dir',
-              'heap', 'page cache', 'memory limit', 'memory reserved', 'cpus reserved'] + cols + ['notes']
+              'heap', 'page cache', 'memory limit', 'memory reserved', 'cpus reserved',
+              'memory in use', 'memory room', 'oom kills', 'java', 'killed tasks'] + cols + ['notes']
+    measured = {}
+    for r in memory_rows(swarm, instances, scope):
+        measured.setdefault(r['svc']['name'], []).append(r)
     rows = []
     for svc in neo4j_rows(swarm, instances, scope):
         name = svc['name']
         short = name[len(STACK) + 1:]
+        mem = measured.get(name, [])
+        # One value per running container; a container that could not be
+        # measured says why in the first of the four columns.
+        in_use = ', '.join(f'not measured: {r["error"]}' if r['error'] else gib(r['anon']) if r['anon'] is not None else ''
+                           for r in mem)
+        room = ', '.join(gib(r['room']) for r in mem if r['room'] is not None)
+        kills = ', '.join(str(r['kills']) for r in mem if r['kills'] is not None)
+        java = ', '.join(r['java'] for r in mem if not r['error'])
         marks = {c: '' for c in cols}
         for inst in instances.values():
             c = inst['instance']
@@ -1446,7 +1774,8 @@ def write_csv(path, swarm, instances, notes, scope=None):
         rows.append([short, display_status(svc, instances), version_of(svc['image']), svc['constraint'],
                      svc['node'], svc.get('since', ''), join('served'), served_by(svc, instances),
                      join('uuid'), ', '.join(dvid_state(m)[0] for m in metas), join('mutation'), join('captured'),
-                     pre_post, svc.get('data_dir', ''), *memory_of(svc), *reservation_of(svc)]
+                     pre_post, svc.get('data_dir', ''), *memory_of(svc), *reservation_of(svc),
+                     in_use, room, kills, java, killed_text(svc)]
                     + [marks[c] for c in cols] + [notes.get(short, '')])
     # The http row from the original sheet: service status per instance.
     http_row = ['http server (neuprinthttp service)'] + [''] * (len(header) - len(cols) - 2)
@@ -1472,6 +1801,7 @@ def write_csv(path, swarm, instances, notes, scope=None):
         w.writerow(['dvid node is the Locked flag of the uuid in its DVID repo (GET /api/repo/<uuid>/info on the server the config names for its skeletons): locked, or UNLOCKED with the number of repo mutations since the build; blank when no config names a DVID server for the dataset:tag.'])
         w.writerow(['served by lists the public endpoints whose config names this store and whose /api/dbmeta/datasets includes a dataset:tag it holds.'])
         w.writerow(['data dir is the volume (or host path) mounted at /data. heap, page cache and memory limit are configured, not measured: the first two from the service environment (NEO4J_*_memory_heap_max__size, NEO4J_*_memory_pagecache_size), the last from the swarm resource limit. memory reserved and cpus reserved are the swarm reservation for each task: what the scheduler sets aside on the node, and what a parked service would need there to start again.'])
+        w.writerow(['memory in use, memory room, oom kills and java are measured, on the node, from the memory cgroup of the running container: in use is its anonymous memory (heap, page cache and native memory, which the kernel cannot reclaim; file cache is not counted), room is the limit the kernel enforces minus in use, oom kills is how many times the kernel has killed a process in this container for memory, and java says whether a java process is running in it (gone = the container is up and serves nothing). Blank when the memory pass was skipped. killed tasks counts the finished tasks of the service that failed with exit 137, with the date of the last: a store that was killed and replaced, which the new container no longer shows.'])
 
 
 def load_notes(path):
@@ -1556,6 +1886,45 @@ def print_capacity(rep, swarm, scope=None):
     rep(s.dim('  reserve there. Memory used outside the swarm, or above a reservation, is not counted.'))
 
 
+def print_memory(rep, swarm, instances, scope=None):
+    """What each running store uses of its memory limit, as measured on its
+    node. See collect_memory for what the figures are."""
+    s = rep.s
+    rows = memory_rows(swarm, instances, scope)
+    if not rows:
+        return
+    rep.heading('--- memory: what each running store uses of its limit ---')
+    w = max([24] + [len(r['short']) for r in rows])
+    rep(s.dim(f'  {"service":<{w}} {"on":<8} {"limit":>8} {"heap+cache":>10}  {"in use":>8} {"room":>8} {"kills":>5}  '
+              f'{"java":<8} killed tasks'))
+    for r in rows:
+        killed = killed_text(r['svc'])
+        killed_s = (s.dim('-') if not killed else s.yellow(killed) if killed_recently(r['svc']) else killed)
+        configured = f'{gib(r["configured"]) if r["configured"] else "-":>10}{"*" if r["no_headroom"] else " "}'
+        head = f'  {r["short"]:<{w}} {r["node"]:<8}'
+        if r['error']:
+            limit = gib(r['svc']['mem_limit_bytes']) if r['svc'].get('mem_limit_bytes') else '-'
+            rep(f'{head} {limit:>8} {configured} {s.yellow("not measured: " + r["error"])}  {killed_s}')
+            continue
+        room = f'{gib(r["room"]) if r["room"] is not None else "-":>8}'
+        if r['share'] is not None and r['share'] < MEMORY_ROOM_WARN:
+            room = s.yellow(room)
+        kills = f'{"?" if r["kills"] is None else r["kills"]:>5}'
+        if r['kills']:
+            kills = s.yellow(kills)
+        java = f'{"GONE" if r["java"] == "gone" else "?" if r["java"] == "unknown" else r["java"]:<8}'
+        java = s.red(java) if r['java'] == 'gone' else s.dim(java) if r['java'] == 'unknown' else java
+        rep(f'{head} {gib(r["limit"]) if r["limit"] else "none":>8} {configured} '
+            f'{gib(r["anon"]) if r["anon"] is not None else "-":>8} {room} {kills}  {java} {killed_s}')
+    starred = sum(1 for r in rows if r['no_headroom'])
+    rep(s.dim('  limit, in use and kills are the kernel\'s figures for the container. in use is anonymous memory'))
+    rep(s.dim('  (heap, page cache, native), which cannot be reclaimed; file cache is not counted. room is limit'))
+    rep(s.dim('  minus in use; when it runs out the kernel kills the store. heap+cache is what the service is'))
+    rep(s.dim(f'  configured to use; * marks a limit no larger than that ({starred} of {len(rows)}): nothing is left for native'))
+    rep(s.dim('  memory once heap and page cache are both full. killed tasks: finished tasks of the service that'))
+    rep(s.dim('  ended with exit 137. ? = not readable on that node.'))
+
+
 def print_report(rep, swarm, instances, manager, show_meta, scope=None):
     s = rep.s
     rep.heading('--- swarm nodes ---')
@@ -1603,6 +1972,7 @@ def print_report(rep, swarm, instances, manager, show_meta, scope=None):
             served = ''
         since = f'{svc["since"]:<11}' if svc.get('since') else s.dim(f'{"-":<11}')
         rep(f'  {short:<{w}} {st_s} {version_of(svc["image"]):<10} {svc["constraint"]:<8} {on} {since} {refs_s} {served}')
+    print_memory(rep, swarm, instances, scope)
     if show_meta:
         print_provenance(rep, swarm, instances, scope)
 
@@ -1655,6 +2025,8 @@ def main(argv):
     p.add_argument('--no-dvid', action='store_true',
                    help='skip asking the DVID servers whether each store\'s uuid is a locked node')
     p.add_argument('--no-endpoints', action='store_true', help='skip the https://neuprint-*.janelia.org probes')
+    p.add_argument('--no-memory', action='store_true',
+                   help='skip reading, on each node, what every running store uses of its memory limit')
     p.add_argument('--notes-from', metavar='CSV', help='copy the notes column from a previous CSV by service name')
     p.add_argument('--no-report', action='store_true', help='do not write results/ files')
     add_baseline_argument(p)
@@ -1698,6 +2070,9 @@ def run(args, remote, token, rep):
         rep(f'scope:     {scope["node"]} ({scope["short"]}) only: {n_here} of {n_neo4j} neo4j services, '
             f'{len(scope["instances"])} of {len(instances)} neuprinthttp instances (the whole fleet is still read)')
     collect_stale_configs(remote, swarm, instances, rep)
+    if not args.no_memory:
+        measured, running = collect_memory(remote, swarm, rep)
+        rep(f'memory:    {measured} of {running} running neo4j containers measured on their nodes')
     if not args.no_endpoints:
         collect_endpoints(instances, token, rep)
     if not args.no_meta:
@@ -1732,7 +2107,6 @@ def run(args, remote, token, rep):
                       'Run without a node for the whole fleet.'))
 
     if not args.no_report:
-        from datetime import datetime
         stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
         out_dir = Path(__file__).resolve().parent.parent / 'results'
         # A one-node report says so in its name, so it is never taken for
