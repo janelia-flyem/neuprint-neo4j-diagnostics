@@ -544,14 +544,15 @@ Rebuilds the "config to neo4j service map" from the live swarm instead of by
 hand, and adds what a spreadsheet cannot hold: what each neuprinthttp instance
 serves right now, which `dataset:tag` each running neo4j actually contains and
 which public hosts expose it, when each container last started, where its
-data lives, how much memory it is allowed, and how much of each node the
-swarm has already promised away.
+data lives, how much memory it is allowed and how much of that it is using,
+and how much of each node the swarm has already promised away.
 
 ```bash
 export NEUPRINT_JWT=<your token>
 ./fleet/fleet-status.py                                    # full run
 ./fleet/fleet-status.py NODE                               # the same run, showing one node only
 ./fleet/fleet-status.py --no-meta                          # skip the cypher-shell pass
+./fleet/fleet-status.py --no-memory                        # skip the memory read on each node
 ./fleet/fleet-status.py --no-endpoints                     # skip the https probes (no token needed)
 ./fleet/fleet-status.py --no-dvid                          # skip asking DVID whether each uuid is locked
 ./fleet/fleet-status.py --notes-from previous-map.csv      # keep the hand-written notes
@@ -566,11 +567,13 @@ pixi run fleet NODE --no-meta                              # e.g. one node, with
 
 Needs key-based ssh as the operator account (`--user`) to the swarm manager
 (`--manager`), to the probe node (`--probe-node`) and to every node that runs
-a neuprinthttp instance; the defaults for all three are in the source. It is read-only against the
+a neuprinthttp instance or a neo4j store; the defaults for all three are in the source. It is read-only against the
 swarm: nothing is scaled, started, stopped or written on any host. The only
 thing it creates is one short-lived `docker run --rm` container on the probe
 node per run, and it checks that node first. `--no-meta` skips the container
-entirely and finishes in about 15 seconds. The endpoint probes run in parallel,
+entirely and finishes in about 15 seconds. The memory read is about three
+of those: one ssh per node, reading kernel files, with no docker command and
+no container (`--no-memory` skips it). The endpoint probes run in parallel,
 one thread per instance, so an unreachable endpoint costs at most one 30 s
 timeout for the whole run, not one per endpoint.
 
@@ -586,16 +589,17 @@ fails, the Meta pass is reported with one `probe / <node>` warning, the
 header says how many stores were read, and every store is marked "not read"
 rather than reported as a fault of the store.
 
-Five sources, each collected independently so one failing does not blank the
+Six sources, each collected independently so one failing does not blank the
 others:
 
 | source | from | gives |
 |---|---|---|
-| **swarm** | `docker service ls / inspect / ps`, `docker node ls`, `docker inspect` of the running tasks, all on the manager | replicas (Up, Parked = 0/0, Not deployed), image tag = Neo4j version, `host.role` placement constraint, the node(s) the task is actually on and when it started, the `/data` volume, heap and page cache settings, the swarm memory limit, the memory and CPUs each node has installed and each service reserves |
+| **swarm** | `docker service ls / inspect / ps`, `docker node ls`, `docker inspect` of the running and the finished tasks, all on the manager | replicas (Up, Parked = 0/0, Not deployed), image tag = Neo4j version, `host.role` placement constraint, the node(s) the task is actually on and when it started, the `/data` volume, heap and page cache settings, the swarm memory limit, the memory and CPUs each node has installed and each service reserves, and how the last few finished tasks of each service ended |
 | **configs** | `/opt/conf/<instance>/conf/config.json`, read over ssh **from the node each neuprinthttp runs on** | main store (**M**) and every `mainstore-alternatives` entry (**A**), each with its `database` key if any; credentials held in memory for the Meta pass and never written |
 | **endpoints** | `https://neuprint-<x>.janelia.org/api/{version,dbmeta/database,dbmeta/datasets}` | what each instance serves, from outside |
 | **meta** | `MATCH (m:Meta) RETURN m.dataset, m.tag, m.uuid, m.hideDataSet, m.totalPreCount, m.totalPostCount, m.latestMutationId, m.lastDatabaseEdit` (as one pipe-joined string), via `cypher-shell` in one throwaway container on the probe node, over the swarm overlay network | `dataset:tag` per running store — the only way to tell `wasp3:v0.8` from `wasp3:v0.0`, whose uuid and lastDatabaseEdit are identical — plus hidden, uuid, synapse counts, the newest DVID mutation the build saw and when |
 | **dvid** | `GET /api/repo/<uuid>/info` on the DVID server each config names as the skeleton source for that `dataset:tag` (`datatypes.skeletons[].engine-config.server`), one fetch per repo, no token | whether the node each store was built from is **locked**, how many mutations the repo has seen since, and which node the skeletons are actually fetched from |
+| **memory** | the memory cgroup of each running neo4j container (`memory.max`, `memory.stat`, `memory.events` on cgroup v2; `memory.limit_in_bytes`, `memory.stat`, `memory.oom_control` on v1) and the names of the processes in it, read over ssh **on the node the container runs on**, with no docker command | the limit the kernel enforces, the memory in use that cannot be reclaimed, the room left, how often the kernel has killed a process in the container for memory, and whether java is running in it |
 
 Why configs come from the running node and not the manager: every host carries
 copies of every config directory, and some are stale. The first run found the
@@ -665,7 +669,9 @@ holds is not served; a dataset:tag is held by two running services; a
 placement constraint names one node and the task runs on another; an endpoint
 serves a dataset no store behind it holds, or fails to serve one that a store
 does hold; a **tagged** dataset was built from a DVID node that is **not
-locked**, so the release's tag names data that can still change under it.
+locked**, so the release's tag names data that can still change under it;
+a neo4j container is up with **no java process** in it, so the service
+reads 1/1 and serves nothing.
 `WARN` is context: an endpoint unreachable from here, a config
 directory with no service, a config.json that could not be read (which also
 suspends the "unreferenced" check, since a store that config might name cannot
@@ -676,7 +682,7 @@ overlay (so it could not be probed), a Meta read that failed for a reason
 other than bolt being down, a DVID server that could not be asked, two
 stores that share a uuid but saw different mutation ids, skeletons
 fetched from a DVID node upstream of the store's or outside its lineage,
-and the two capacity findings described next.
+and the capacity and memory findings described next.
 
 **Capacity.** After the node list the report has one row per node: memory
 and CPUs installed, reserved and free, the number of tasks placed there, and
@@ -716,6 +722,74 @@ container using more than it reserved (up to its limit), are not in them,
 so a node can be short of memory with room left to reserve. The table is
 read from the running swarm, not from the stack file, so it also counts a
 service the file no longer has.
+
+**Memory.** A limit is a setting; whether the store fits inside it is not.
+After the services table the report has one row per running store, measured
+on the node it runs on:
+
+```
+--- memory: what each running store uses of its limit ---
+  service                  on          limit heap+cache    in use     room kills  java     killed tasks
+  neo4j-fib19              node-b      14.0G      10.0G      9.2G     4.8G     0  running  -
+  neo4j-flywire            node-a     125.0G     125.0G*   101.0G    24.0G     0  running  4, last 2026-12-10
+  neo4j-optic-lobe-v1_1    node-b      60.0G      60.0G*    57.1G     2.9G     0  running  -
+```
+
+`limit`, `in use` and `kills` are the kernel's own figures for the
+container, from its memory cgroup. `in use` is anonymous memory: heap, page
+cache and the native memory a JVM uses outside both. That is what the kernel
+cannot reclaim, so it is what the limit is really measured against; file
+cache is left out, because the kernel drops it before it kills anything.
+`room` is the limit minus `in use`. `heap+cache` is what the service is
+configured to use, and a `*` marks a limit no larger than that: such a store
+has nothing left for native memory once its heap and its page cache are both
+full. The star is not a finding on its own, because a store smaller than its
+page cache never fills it, but it is the sizing every kill here has had in
+common.
+
+What a kill looks like depends on the image, and neither form shows in
+`docker service ls`:
+
+- On 4.4 and later the container ends with the java process. The swarm
+  starts a new task, the service reads `1/1` again within a minute, and the
+  new container's kill count is zero. The only trace is the swarm's record
+  of the finished task, which failed with exit 137 (128 + SIGKILL). That is
+  the `killed tasks` column. One store here had been killed four times in
+  two months and another three times in one evening; the report showed
+  neither, only a `since` date that had moved.
+- On the 3.5 image java is not the container's first process. The container
+  stays up with nothing listening, the service reads `1/1`, and the store
+  serves nothing until someone restarts it; one sat that way for a day and
+  a half. Here the kill count is not zero and `java` reads `GONE`. A full
+  run also reports such a store as bolt not answering; this says why, and
+  says it without the probe container.
+
+The findings:
+
+- `memory / <service> / no java` (`DIFF`): the container is running and none
+  of its processes is java.
+- `service / <service> / killed` (`WARN`): a finished task of the service
+  failed with exit 137 in the last 14 days. Older ones stay in the table.
+- `memory / <service> / oom kill` (`WARN`): the kernel has killed a process
+  in a container that is still serving.
+- `memory / <service> / room` (`WARN`): less than 5% of the limit is left.
+- `memory / <node> / not read` and `memory / <node> / no cgroup` (`WARN`):
+  the node could not be reached, or a container's cgroup is not where the
+  tool looks. The stores concerned are named, and shown as not measured.
+
+What the figures cannot say. Exit 137 means the container was killed, not
+why: for a store it is as a rule the memory limit (the kernel log on the
+node settles it), but a restart of the Docker daemon or of the host ends
+every container on the node the same way. So a failure that falls within 15
+seconds of failures of two or more other services on the same node is not
+counted. A task the swarm stopped on purpose is `shutdown`, not `failed`,
+even when it had to be killed after its grace period, so a restart or a
+nightly swap never counts. The swarm keeps only the last few tasks of each
+slot and drops them when a service is scaled to zero, so the column is
+recent history, not a ledger. `java` reads `?` when the process names cannot
+be read and `kills` reads `?` where the node's kernel does not expose the
+counter; neither is reported as a fault. `--no-memory` skips the node reads;
+the `killed` finding stays, because it comes from the swarm.
 
 **One node.** `fleet-status.py NODE` answers "what is going on with this
 node": `NODE` is a `host.role` label or a hostname, short or full. The
@@ -781,6 +855,8 @@ Both files are gitignored: they name internal hosts.
 | `data dir` | the mount at `/data` | the named volume (or host path) the store lives in; needed before moving anything off a host. |
 | `heap`, `page cache`, `memory limit` | `NEO4J_*_memory_heap_max__size`, `NEO4J_*_memory_pagecache_size`, the swarm resource limit | configured, not measured: what the store may use, for capacity planning when consolidating hosts. Three columns so a sheet can sum them. Only the memory keys leave the host: the same Env block can carry `NEO4J_AUTH`. |
 | `memory reserved`, `cpus reserved` | the swarm resource reservation | what the scheduler sets aside on the node for each task, and what a parked service needs free there before it can start again. Summed by `running on`, they give the capacity table's `reserved`. |
+| `memory in use`, `memory room`, `oom kills`, `java` | the container's memory cgroup, read on its node | measured, where the three before are configured: the anonymous memory the store is using, what is left of its limit, how often the kernel has killed a process in this container for memory, and whether java is running in it (`gone` = up and serving nothing). One value per running container; `not measured: <why>` in the first when the node or the cgroup could not be read; blank when the pass was skipped. |
+| `killed tasks` | the swarm's record of finished tasks | how many of the service's remembered tasks failed with exit 137, with the date of the last: a store that was killed and replaced, which its new container no longer shows. |
 
 When the probe container cannot run at all, or does not finish within its
 time limit, that is reported once as `probe / <node> / <image>` with the
